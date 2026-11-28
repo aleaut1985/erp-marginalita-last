@@ -508,6 +508,48 @@ async function atelierReady(nome, oidIn, dry) {
   if (err) return ({ success: false, error: /access|scope|denied/i.test(err) ? 'Manca il permesso write_orders sull\'app ERP' : err });
   return ({ success: true });
 }
+// v5.80: riassortimento borse — venduti ultimi 45 gg (netto resi, tutti i canali, no DUO/MM) e ordine consigliato per i 45 gg successivi
+async function riassortimentoBorse(giorni = 45) {
+  const ck = 'riass_borse_v1_' + giorni;
+  try { const c = await kvGet(ck); if (c) return JSON.parse(c); } catch (_) {}
+  const oggi = new Date(); const da = new Date(oggi.getTime() - giorni * 86400000);
+  const ymd = d => getRomeDateString(d);
+  let ordini = await getShopifyOrders('custom', ymd(da), ymd(oggi));
+  const per = {};
+  for (const o of ordini) {
+    if (o.cancelled_at) continue;
+    const resi = {}; (o.refunds || []).forEach(r => (r.refund_line_items || []).forEach(x => { resi[x.line_item_id] = (resi[x.line_item_id] || 0) + (parseInt(x.quantity) || 0); }));
+    for (const li of (o.line_items || [])) {
+      const sku = String(li.sku || '').trim();
+      if (!/^BAG/i.test(sku) || !li.product_id) continue;
+      const q = Math.max(0, (parseInt(li.quantity) || 0) - (resi[li.id] || 0));
+      const k = String(li.product_id);
+      if (!per[k]) per[k] = { product_id: k, titolo: li.title, sku, venduti: 0, resi: 0, canali: {} };
+      per[k].venduti += q; per[k].resi += (resi[li.id] || 0);
+      if (q) { const mp = riconosciMarketplace(o).config.nome; per[k].canali[mp] = (per[k].canali[mp] || 0) + q; }
+    }
+  }
+  const ids = Object.keys(per);
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    try {
+      const d = await shopifyGraphQL('query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id title vendor handle status totalInventory featuredImage{ url } variants(first:1){ nodes{ inventoryItem{ unitCost{ amount } } } } } } }', { ids: chunk.map(x => 'gid://shopify/Product/' + x) });
+      (d.nodes || []).forEach(n => { if (!n || !n.id) return; const r = per[n.id.split('/').pop()]; if (!r) return;
+        r.titolo = n.title || r.titolo; r.brand = n.vendor || ''; r.handle = n.handle; r.stato = n.status; r.giacenza = Math.max(0, n.totalInventory || 0);
+        r.immagine = n.featuredImage ? n.featuredImage.url + (n.featuredImage.url.includes('?') ? '&' : '?') + 'width=160' : null;
+        const c = n.variants?.nodes?.[0]?.inventoryItem?.unitCost?.amount; r.costo = c != null ? parseFloat(c) : null; });
+    } catch (e) { console.log('[riass] gql', e.message); }
+  }
+  const righe = Object.values(per).filter(r => r.venduti > 0).map(r => {
+    const g = r.giacenza || 0, ritmo = r.venduti / giorni;
+    const da_ordinare = Math.max(0, r.venduti - g);
+    return { ...r, giacenza: g, ritmo: Math.round(ritmo * 100) / 100, copertura_gg: ritmo > 0 ? Math.round(g / ritmo) : null, da_ordinare, valore: r.costo != null ? Math.round(da_ordinare * r.costo) : null, canali: Object.entries(r.canali).sort((a, b) => b[1] - a[1]).map(([nome, n]) => ({ nome, n })) };
+  }).sort((a, b) => b.venduti - a.venduti);
+  const out = { giorni, da: ymd(da), a: ymd(oggi), aggiornato: new Date().toISOString(), righe,
+    totali: { modelli: righe.length, venduti: righe.reduce((t, r) => t + r.venduti, 0), da_ordinare: righe.reduce((t, r) => t + r.da_ordinare, 0), valore: righe.reduce((t, r) => t + (r.valore || 0), 0), modelli_da_ordinare: righe.filter(r => r.da_ordinare > 0).length } };
+  try { await kvSetEx(ck, 3 * 3600, JSON.stringify(out)); } catch (_) {}
+  return out;
+}
 function fornitoreSku(sku) { return isMMSku(sku) ? 'MANTOVA MODA' : (isDuoSku(sku) ? 'DUOMO' : ''); }
 
 // ============ CURRENCY HELPERS ============
@@ -2830,6 +2872,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .bs-stat.fatturato { background: var(--gold-light); }
   .bs-stat.ricavo { background: var(--green-light); color: var(--green-dark); }
   .bs-stat.ricavo .bs-stat-value { color: var(--green-dark); }
+  .ria-kpi { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-bottom: 14px; } .ria-kpi > div { background: var(--gray-100); border-radius: 12px; padding: 10px 12px; } .ria-kpi span { display: block; font-size: 0.64rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--gray-500); } .ria-kpi b { font-size: 1.05rem; font-weight: 600; white-space: nowrap; }
+  .ria-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: 0.74rem; color: var(--gray-500); }
+  .ria-wrap { overflow-x: auto; } .ria-t { width: 100%; border-collapse: collapse; font-size: 0.8rem; font-variant-numeric: tabular-nums; } .ria-t th { font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--gray-500); font-weight: 500; text-align: right; padding: 4px 6px; white-space: nowrap; } .ria-t th:nth-child(1), .ria-t th:nth-child(2) { text-align: left; }
+  .ria-t td { border-top: 1px solid var(--gray-100); padding: 6px; text-align: right; white-space: nowrap; } .ria-t td.ria-p { text-align: left; white-space: normal; min-width: 180px; } .ria-t td.ria-i { width: 44px; padding-right: 0; } .ria-t td.ria-i img, .ria-t td.ria-i span { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; display: block; background: var(--gray-100); }
+  .ria-p b { font-weight: 500; display: block; } .ria-p small { color: var(--gray-500); font-size: 0.68rem; }
+  .ria-o { font-weight: 600; } .ria-o.si { color: #B42318; } .ria-zero { color: var(--gray-300); }
+  @media (max-width: 640px) { .ria-kpi { grid-template-columns: repeat(2, minmax(0,1fr)); } }
   .bs2 { display: block; }
   .bs2-kpi { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-bottom: 18px; }
   .bs2-kpi > div { background: var(--gray-100); border-radius: 12px; padding: 10px 12px; }
@@ -3276,6 +3325,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
       <div id="bs-content" class="bs-grid"><div class="bs-empty">Caricamento prodotti...</div></div>
     </div>
+    <div class="section" id="riass-sec">
+      <div class="section-header"><div><div class="section-title">Riassortimento borse</div><div class="section-subtitle">Venduti negli ultimi 45 giorni (netto resi, tutti i canali, esclusi Duomo e Mantova Moda) e ordine consigliato per coprire i prossimi 45 giorni allo stesso ritmo</div></div></div>
+      <div id="riass-content"><div class="bs-empty">Caricamento riassortimento...</div></div>
+    </div>
   </div>
   <div id="ricerche-tab" class="tab-content">
     <div class="section">
@@ -3495,6 +3548,7 @@ function showTab(name) {
   const tabBtn = document.querySelector('.tab[data-tab="' + name + '"]'); if (tabBtn) tabBtn.classList.add('active');
   if (name === 'compare' && !document.getElementById('compare-body').children.length) confronta();
   if (name === 'ricerche' && !RIC_DATA) caricaRicerche(false);
+  if (name === 'bestsellers' && !RIASS_DATA) caricaRiass(false);
   if (name === 'bestsellers') { const bsContent = document.getElementById('bs-content'); if (bsContent.querySelector('.bs-empty') && !bsContent.querySelector('.bs-loading')) { const activeBtn = document.querySelector('[data-bs-periods] .period-btn.active') || document.querySelector('[data-bs-periods] .period-btn[data-period="month"]'); loadBestSellers(activeBtn ? activeBtn.dataset.period : 'month', activeBtn); } }
 }
 
@@ -3502,12 +3556,12 @@ function renderErrors(ordiniConErrori) {
   const panel = document.getElementById('errors-panel');
   if (!ordiniConErrori || ordiniConErrori.length === 0) { panel.innerHTML = ''; return; }
   const rows = ordiniConErrori.slice(0, 50).map(o => {
-    const prods = o.prodotti_senza_costo.map(p => '&nbsp;&nbsp;&nbsp;• ' + (p.title || 'Senza titolo') + (p.sku ? ' [SKU: ' + p.sku + ']' : '')).join('<br>');
+    const prods = o.prodotti_senza_costo.map(p => '&nbsp;&nbsp;&nbsp;• ' + (p.title || 'Senza titolo') + (p.sku ? ' [SKU: ' + p.sku + ']' : '') + ' → ' + (p.motivo || 'costo mancante')).join('<br>');
     const origPrice = o.currency && o.currency !== 'EUR' ? o.currency + ' ' + o.total_price + ' → €' + (o.total_price_eur || 0).toFixed(2) : '€' + o.total_price;
     return '<div><strong>Ordine #' + (o.order_number || o.name || o.id) + '</strong> (' + o.marketplace + ', ' + origPrice + ')<br>' + prods + '</div>';
   }).join('');
   const moreMsg = ordiniConErrori.length > 50 ? '<div style="margin-top:8px; font-style:italic;">... e altri ' + (ordiniConErrori.length - 50) + ' ordini</div>' : '';
-  panel.innerHTML = '<div class="error-box"><strong>⚠ ' + ordiniConErrori.length + ' ordini esclusi: prodotti senza "Cost per item" su Shopify</strong>Aggiungi il costo su Shopify → Prodotti → Inventario.<div class="error-list">' + rows + moreMsg + '</div></div>';
+  panel.innerHTML = '<div class="error-box"><strong>⚠ ' + ordiniConErrori.length + ' ordini esclusi dai conti (margine non calcolabile)</strong>Costo mancante: aggiungilo su Shopify → Prodotti → Inventario ("Cost per item"). Prezzo Mark Foy mancante: serve il prezzo B2B nel campo mark_foy_price del prodotto.<div class="error-list">' + rows + moreMsg + '</div></div>';
 }
 
 function renderForeignCurrency(ordiniEstero) {
@@ -3894,6 +3948,33 @@ function bsEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, functi
 function bsEur(n) { return '€' + Math.round(n || 0).toLocaleString('it-IT'); }
 function bsMargCls(m) { return m >= 30 ? 'ok' : (m >= 15 ? 'mid' : 'low'); }
 function bsFiltro(f) { BS_FILTRO = f; renderBestSellers2(BS_DATA); }
+// v5.80: riassortimento borse
+var RIASS_DATA = null, RIASS_SOLO = true;
+async function caricaRiass(forza) {
+  var c = document.getElementById('riass-content'); if (!c) return;
+  c.innerHTML = '<div class="bs-empty bs-loading">Calcolo in corso (ordini degli ultimi 45 giorni)…</div>';
+  try { var d = await fetchNoCache('/api/riassortimento-borse' + (forza ? '?ricalcola=1' : '')); if (!d.success) throw new Error(d.error || 'errore'); RIASS_DATA = d; renderRiass(); }
+  catch (e) { c.innerHTML = '<div class="bs-empty">Errore: ' + e.message + '</div>'; }
+}
+function renderRiass() {
+  var d = RIASS_DATA, c = document.getElementById('riass-content'); if (!d || !c) return;
+  var esc = function (t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (x) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[x]; }); };
+  var eur = function (n) { return n == null ? '—' : '€' + Math.round(n).toLocaleString('it-IT'); };
+  var t = d.totali, righe = RIASS_SOLO ? d.righe.filter(function (r) { return r.da_ordinare > 0; }) : d.righe;
+  var fd = function (s) { var p = s.split('-'); return p[2] + '/' + p[1]; };
+  var h = '<div class="ria-kpi"><div><span>Borse vendute</span><b>' + t.venduti + ' pz</b></div><div><span>Modelli venduti</span><b>' + t.modelli + '</b></div><div><span>Da riordinare</span><b>' + t.da_ordinare + ' pz · ' + t.modelli_da_ordinare + ' modelli</b></div><div><span>Valore ordine (costo)</span><b>' + eur(t.valore) + '</b></div></div>';
+  h += '<div class="ria-bar"><span>Periodo ' + fd(d.da) + ' → ' + fd(d.a) + ' · aggiornato ' + new Date(d.aggiornato).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) + '</span><span class="bs2-chips"><button type="button" class="bs2-chip' + (RIASS_SOLO ? ' on' : '') + '" onclick="RIASS_SOLO=true;renderRiass()">Da ordinare</button><button type="button" class="bs2-chip' + (RIASS_SOLO ? '' : ' on') + '" onclick="RIASS_SOLO=false;renderRiass()">Tutte</button><button type="button" class="bs2-chip" onclick="caricaRiass(true)">Ricalcola</button></span></div>';
+  if (!righe.length) { c.innerHTML = h + '<div class="bs-empty">Nessuna borsa da riordinare: la giacenza copre i prossimi 45 giorni.</div>'; return; }
+  h += '<div class="ria-wrap"><table class="ria-t"><thead><tr><th></th><th>Borsa</th><th>Venduti 45 gg</th><th>Giacenza</th><th>Copertura</th><th>Ordine 45 gg</th><th>Costo</th><th>Valore</th></tr></thead><tbody>';
+  righe.forEach(function (r) {
+    var can = r.canali.slice(0, 3).map(function (x) { return x.nome + ' ' + x.n; }).join(' · ');
+    h += '<tr><td class="ria-i">' + (r.immagine ? '<img src="' + esc(r.immagine) + '" alt="" loading="lazy">' : '<span></span>') + '</td>'
+      + '<td class="ria-p"><b>' + esc(r.titolo) + '</b><small>' + esc(r.sku) + (can ? ' · ' + esc(can) : '') + (r.stato && r.stato !== 'ACTIVE' ? ' · ' + esc(r.stato.toLowerCase()) : '') + '</small></td>'
+      + '<td>' + r.venduti + '</td><td>' + r.giacenza + '</td><td>' + (r.copertura_gg == null ? '—' : r.copertura_gg + ' gg') + '</td>'
+      + '<td class="ria-o' + (r.da_ordinare > 0 ? ' si' : ' ria-zero') + '">' + r.da_ordinare + '</td><td>' + eur(r.costo) + '</td><td>' + (r.da_ordinare > 0 ? eur(r.valore) : '—') + '</td></tr>';
+  });
+  c.innerHTML = h + '</tbody></table></div>';
+}
 function renderBestSellers2(d) {
   BS_DATA = d;
   var cont = document.getElementById('bs-content');
@@ -6335,6 +6416,10 @@ export default async function handler(req, res) {
       } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
     }
 
+    if (req.method === 'GET' && path === '/api/riassortimento-borse') {
+      try { if (query.get('ricalcola')) { try { await kvSetEx('riass_borse_v1_45', 1, ''); } catch (_) {} } return res.json({ success: true, ...(await riassortimentoBorse(45)) }); }
+      catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+    }
     if (req.method === 'GET' && path === '/api/bestsellers') {
       const periodo = query.get('periodo') || 'month';
       const from = query.get('from'); const to = query.get('to');
