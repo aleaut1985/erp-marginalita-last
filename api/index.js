@@ -571,8 +571,22 @@ async function ordiniDaConfermare() {
     }
     if (!c.pageInfo.hasNextPage) break; after = c.pageInfo.endCursor;
   }
+  // margine per ordine (stesso calcolo della notifica), con cache 10 min
+  const tutti = [...out.duo, ...out.mm]; const ids = [...new Set(tutti.map(o => o.oid))].filter(id => !MEM_MARG_DAC.has(id) || Date.now() - MEM_MARG_DAC.get(id).t > 600000);
+  if (ids.length) {
+    try {
+      const token = await getShopifyAccessToken();
+      for (let i = 0; i < ids.length; i += 100) {
+        const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2024-01/orders.json?status=any&limit=250&ids=${ids.slice(i, i + 100).join(',')}`, { headers: { 'X-Shopify-Access-Token': token } });
+        const j = await r.json();
+        await Promise.all((j.orders || []).map(async o => { try { const m = await margineOrdineSingolo(o); MEM_MARG_DAC.set(String(o.id), { t: Date.now(), m }); } catch (e) { console.log('[dac marg]', e.message); } }));
+      }
+    } catch (e) { console.log('[dac marg]', e.message); }
+  }
+  tutti.forEach(o => { const c = MEM_MARG_DAC.get(o.oid); if (c) { o.margine = Math.round(c.m.margine); o.pct = Math.round(c.m.pct * 10) / 10; o.incasso = Math.round(c.m.incasso); o.costo_mancante = c.m.mancanti > 0; } });
   return out;
 }
+const MEM_MARG_DAC = new Map();
 function fornitoreSku(sku) { return isMMSku(sku) ? 'MANTOVA MODA' : (isDuoSku(sku) ? 'DUOMO' : ''); }
 
 // ============ CURRENCY HELPERS ============
@@ -3071,6 +3085,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .dac-o { padding: 10px 14px; border-top: 1px solid var(--gray-100); display: grid; gap: 6px; } .dac-o:first-child { border-top: none; }
   .dac-h { display: flex; justify-content: space-between; gap: 8px; font-size: 0.8rem; } .dac-h b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .dac-h span { color: var(--gray-500); white-space: nowrap; font-size: 0.74rem; }
   .dac-it { display: flex; gap: 8px; align-items: center; font-size: 0.76rem; } .dac-it img, .dac-it i { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--gray-100); flex: none; display: block; } .dac-it div { min-width: 0; } .dac-it small { display: block; color: var(--gray-500); font-size: 0.68rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dac-m { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; } .dac-m.ok { color: var(--green-dark); } .dac-m.mid { color: #8B6914; } .dac-m.low { color: #B42318; } .dac-m.na { color: var(--gray-500); font-weight: 500; }
   .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
   @media (max-width: 640px) { .dac { grid-template-columns: 1fr; } }
   .last-orders { margin: -12px 0 24px; border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; overflow: hidden; }
@@ -3667,7 +3682,8 @@ async function caricaDaConfermare() {
     l.innerHTML = arr.map(function (o) {
       var dt = new Date(o.creato), quando = dt.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + dt.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
       var nome = esc(o.name), oid = String(o.oid || '').replace(/[^0-9]/g, '');
-      return '<div class="dac-o"><div class="dac-h"><b>' + nome + '</b><span>' + esc(o.canale) + (o.paese ? ' · ' + esc(o.paese) : '') + ' · ' + quando + '</span></div>'
+      var mg = o.margine == null ? '' : '<div class="dac-m ' + (o.costo_mancante ? 'na' : (o.pct >= 15 ? 'ok' : (o.pct >= 8 ? 'mid' : 'low'))) + '">€' + Number(o.incasso || 0).toLocaleString('it-IT') + ' · margine ' + (o.costo_mancante ? 'n.d. (costo mancante)' : (o.margine < 0 ? '−' : '+') + '€' + Math.abs(o.margine).toLocaleString('it-IT') + ' · ' + String(o.pct).replace('.', ',') + '%') + '</div>';
+      return '<div class="dac-o"><div class="dac-h"><b>' + nome + '</b><span>' + esc(o.canale) + (o.paese ? ' · ' + esc(o.paese) : '') + ' · ' + quando + '</span></div>' + mg
         + o.articoli.map(function (a) { return '<div class="dac-it">' + (a.img ? '<img src="' + esc(a.img) + '" alt="" loading="lazy">' : '<i></i>') + '<div>' + esc(a.titolo) + (a.q > 1 ? ' ×' + a.q : '') + '<small>' + esc(a.sku) + '</small></div></div>'; }).join('')
         + '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ATELIER READY)</button></div></div>';
     }).join('');
@@ -5809,7 +5825,7 @@ export default async function handler(req, res) {
       if (query.get('ordsc')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name createdAt sourceName totalDiscountsSet{ shopMoney{ amount } } discountApplications(first:5){ nodes{ __typename value{ ... on PricingPercentageValue{ percentage } } ... on AutomaticDiscountApplication{ title } ... on DiscountCodeApplication{ code } } } } } }', { q: query.get('ordsc') }));
       if (query.get('sposta')) { const pid = 'gid://shopify/Product/' + query.get('sposta').replace(/\D/g, ''); const da = 'gid://shopify/Collection/' + String(query.get('da')).replace(/\D/g, ''); const a = 'gid://shopify/Collection/' + String(query.get('a')).replace(/\D/g, ''); const r1 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionAddProducts(id:$id, productIds:$p){ userErrors{ message } } }', { id: a, p: [pid] }); const r2 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionRemoveProducts(id:$id, productIds:$p){ job{ id } userErrors{ message } } }', { id: da, p: [pid] }); const chk = await shopifyGraphQL('query($id:ID!){ product(id:$id){ title collections(first:60){ nodes{ handle } } } }', { id: pid }); return res.json({ r1, r2, chk }); }
       if (query.get('riass')) { const r = await riassortimentoBorse(45); return res.json({ totali: r.totali, da: r.da, a: r.a, top: r.righe.slice(0, 15).map(x => [x.titolo, x.sku, x.venduti, x.giacenza, x.da_ordinare, x.costo, x.valore]) }); }
-      if (query.get('dac')) { const r = await ordiniDaConfermare(); return res.json({ duo: r.duo.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), mm: r.mm.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]) }); }
+      if (query.get('dac')) { const r = await ordiniDaConfermare(); return res.json({ duo: r.duo.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), mm: r.mm.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), marg: [...r.duo, ...r.mm].map(o => [o.name, o.incasso, o.margine, o.pct, o.costo_mancante]) }); }
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
       if (query.get('discounts')) return res.json(await shopifyGraphQL('{ discountNodes(first:100, query:"status:active"){ nodes{ id discount{ __typename ... on DiscountAutomaticBasic{ title startsAt endsAt combinesWith{ orderDiscounts productDiscounts shippingDiscounts } customerGets{ value{ ... on DiscountPercentage{ percentage } } items{ __typename ... on DiscountCollections{ collections(first:5){ nodes{ handle productsCount{ count } } } } ... on DiscountProducts{ products(first:3){ nodes{ title } } } } } } ... on DiscountCodeBasic{ title startsAt endsAt } } } } }'));
       if (query.get('coll')) { const h = query.get('coll'); let after = null, out = [], info = null; for (let i = 0; i < 20; i++) { const d = await shopifyGraphQL('query($h:String!,$a:String){ collectionByHandle(handle:$h){ title productsCount{ count } products(first:250, after:$a){ pageInfo{ hasNextPage endCursor } nodes{ title vendor handle status totalInventory productType tags variants(first:1){ nodes{ price compareAtPrice sku } } } } } }', { h, a: after }); const c = d.collectionByHandle; if (!c) return res.json({ error: 'no coll' }); info = { title: c.title, count: c.productsCount?.count }; out = out.concat(c.products.nodes.map(n => ({ t: n.title, v: n.vendor, h: n.handle, s: n.status, q: n.totalInventory, ty: n.productType, p: n.variants.nodes[0]?.price, c: n.variants.nodes[0]?.compareAtPrice, sku: n.variants.nodes[0]?.sku, tg: n.tags.filter(x => /DIFETTO|DUOMO|AMM/i.test(x)).join(',') }))); if (!c.products.pageInfo.hasNextPage) break; after = c.products.pageInfo.endCursor; } return res.json({ info, prodotti: out }); }
