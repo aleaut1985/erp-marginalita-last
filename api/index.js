@@ -499,8 +499,8 @@ async function atelierReady(nome, oidIn, dry) {
     }
   }
   if (!o) return ({ success: false, error: 'Ordine ' + nome + ' non trovato', dbg });
-  const mm = (o.lineItems?.edges || []).some(e => isMMSku(e.node.sku));
-  if (!mm) return ({ success: false, error: 'Nessun articolo Mantova Moda (AMM-) in questo ordine' });
+  const mm = (o.lineItems?.edges || []).some(e => isMMSku(e.node.sku) || isDuoSku(e.node.sku));
+  if (!mm) return ({ success: false, error: 'Nessun articolo Mantova Moda o Duomo in questo ordine' });
   if ((o.tags || []).some(t => String(t).toUpperCase() === 'ATELIER READY')) return ({ success: true, gia: true });
   if (dry) return ({ success: true, dry: true, ordine: o.name, tags: o.tags, skus: (o.lineItems?.edges || []).map(e => e.node.sku) });
   const r = await shopifyGraphQL('mutation($id:ID!,$t:[String!]!){ tagsAdd(id:$id, tags:$t){ userErrors { message } } }', { id: o.id, t: ['ATELIER READY'] });
@@ -548,6 +548,29 @@ async function riassortimentoBorse(giorni = 45) {
   const out = { giorni, da: ymd(da), a: ymd(oggi), aggiornato: new Date().toISOString(), righe,
     totali: { modelli: righe.length, venduti: righe.reduce((t, r) => t + r.venduti, 0), da_ordinare: righe.reduce((t, r) => t + r.da_ordinare, 0), valore: righe.reduce((t, r) => t + (r.valore || 0), 0), modelli_da_ordinare: righe.filter(r => r.da_ordinare > 0).length } };
   try { await kvSetEx(ck, 3 * 3600, JSON.stringify(out)); } catch (_) {}
+  return out;
+}
+// v5.81: ordini DUO / MM da spedire senza tag ATELIER READY (ultimi 60 giorni, non evasi, non annullati)
+async function ordiniDaConfermare() {
+  const da = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+  const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled -tag:'ATELIER READY'`;
+  const out = { duo: [], mm: [] }; let after = null;
+  for (let i = 0; i < 10; i++) {
+    const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
+    const c = d.orders;
+    for (const e of (c.edges || [])) {
+      const o = e.node;
+      if (o.cancelledAt || (o.tags || []).some(t => String(t).toUpperCase() === 'ATELIER READY')) continue;
+      if (/REFUNDED|VOIDED/.test(o.displayFinancialStatus || '')) continue;
+      const items = (o.lineItems.edges || []).map(x => x.node).filter(li => (li.currentQuantity ?? li.quantity) > 0);
+      const duo = items.filter(li => isDuoSku(li.sku)), mm = items.filter(li => isMMSku(li.sku));
+      const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: o.sourceName || '', tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
+      const mapIt = arr => arr.map(li => ({ titolo: li.title, sku: li.sku, q: li.currentQuantity ?? li.quantity, img: li.image ? li.image.url + (li.image.url.includes('?') ? '&' : '?') + 'width=120' : null }));
+      if (duo.length) out.duo.push({ ...base, articoli: mapIt(duo) });
+      if (mm.length) out.mm.push({ ...base, articoli: mapIt(mm) });
+    }
+    if (!c.pageInfo.hasNextPage) break; after = c.pageInfo.endCursor;
+  }
   return out;
 }
 function fornitoreSku(sku) { return isMMSku(sku) ? 'MANTOVA MODA' : (isDuoSku(sku) ? 'DUOMO' : ''); }
@@ -3039,6 +3062,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   @media (max-width: 520px) { .traffic .nl-cmp { grid-template-columns: 1fr; } }
   .traffic .t-err { grid-column: 1 / -1; font-size: 0.75rem; color: var(--gray-500); }
   .perf-grid { margin: 0 0 4px; } #perf-ieri { margin: 8px 0 12px; } #perf-ieri:empty { display: none; } .perf-range { margin-bottom: 14px; }
+  .dac { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; margin: 0 0 16px; align-items: start; }
+  .dac-g { border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; overflow: hidden; }
+  .dac-g > summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; } .dac-g > summary::-webkit-details-marker { display: none; }
+  .dac-l { font-size: 0.84rem; font-weight: 600; } .dac-l small { display: block; font-size: 0.66rem; font-weight: 400; color: var(--gray-500); }
+  .dac-n { font-size: 1.3rem; font-weight: 600; min-width: 34px; text-align: center; padding: 2px 10px; border-radius: 999px; background: var(--gray-100); } .dac-n.on { background: #FDECEC; color: #B42318; } .dac-n.ok { background: var(--green-light); color: var(--green-dark); }
+  .dac-list { border-top: 1px solid var(--gray-100); max-height: 420px; overflow-y: auto; }
+  .dac-o { padding: 10px 14px; border-top: 1px solid var(--gray-100); display: grid; gap: 6px; } .dac-o:first-child { border-top: none; }
+  .dac-h { display: flex; justify-content: space-between; gap: 8px; font-size: 0.8rem; } .dac-h b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .dac-h span { color: var(--gray-500); white-space: nowrap; font-size: 0.74rem; }
+  .dac-it { display: flex; gap: 8px; align-items: center; font-size: 0.76rem; } .dac-it img, .dac-it i { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--gray-100); flex: none; display: block; } .dac-it div { min-width: 0; } .dac-it small { display: block; color: var(--gray-500); font-size: 0.68rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
+  @media (max-width: 640px) { .dac { grid-template-columns: 1fr; } }
   .last-orders { margin: -12px 0 24px; border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; overflow: hidden; }
   .lo-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; font-size: 0.8rem; color: var(--gray-700); letter-spacing: 0.02em; border-bottom: 1px solid var(--gray-200, #e8e2d6); }
   .lo-count { font-size: 0.72rem; color: var(--gray-500); }
@@ -3275,6 +3309,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="oggi-kpi dark"><div class="ch-lab">Incassato</div><div class="oggi-val" id="lordo">—</div><div class="oggi-sub" id="ordini-count">— ordini</div></div>
         <div class="oggi-kpi pos" id="kpi-netto-box"><div class="ch-lab">Margine netto</div><div class="oggi-val" id="netto">—</div><div class="oggi-sub" id="margine-sub">—</div></div>
       </div>
+      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="traffic" id="traffic-box" hidden></div>
       <div class="oggi-ieri" id="perf-ieri"></div>
       <details class="kpi-more"><summary><span>IVA e costi</span><span class="kpi-more-val" id="kpi-more-val" style="color:var(--gray-700)"></span></summary>
@@ -3619,6 +3654,26 @@ function loAtelierBtn(o) {
   var n = String(o.name || ('#' + o.order_number)).replace(/[&<>"']/g, '');
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato ad Atelier</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" onclick="loAtelierReady(this)">Invia ad Atelier (tag ATELIER READY)</button></div>';
+}
+// v5.81: ordini Duomo / Mantova Moda da spedire senza tag
+async function caricaDaConfermare() {
+  var esc = function (t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (x) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[x]; }); };
+  var fill = function (id, arr, err) {
+    var box = document.getElementById(id); if (!box) return;
+    var n = box.querySelector('.dac-n'), l = box.querySelector('.dac-list');
+    if (err) { n.textContent = '!'; l.innerHTML = '<div class="dac-empty">Errore: ' + esc(err) + '</div>'; return; }
+    n.textContent = arr.length; n.className = 'dac-n ' + (arr.length ? 'on' : 'ok');
+    if (!arr.length) { l.innerHTML = '<div class="dac-empty">Nessun ordine in attesa.</div>'; return; }
+    l.innerHTML = arr.map(function (o) {
+      var dt = new Date(o.creato), quando = dt.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + dt.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' });
+      var nome = esc(o.name), oid = String(o.oid || '').replace(/[^0-9]/g, '');
+      return '<div class="dac-o"><div class="dac-h"><b>' + nome + '</b><span>' + esc(o.canale) + (o.paese ? ' · ' + esc(o.paese) : '') + ' · ' + quando + '</span></div>'
+        + o.articoli.map(function (a) { return '<div class="dac-it">' + (a.img ? '<img src="' + esc(a.img) + '" alt="" loading="lazy">' : '<i></i>') + '<div>' + esc(a.titolo) + (a.q > 1 ? ' ×' + a.q : '') + '<small>' + esc(a.sku) + '</small></div></div>'; }).join('')
+        + '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ATELIER READY)</button></div></div>';
+    }).join('');
+  };
+  try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); }
+  catch (e) { fill('dac-duo', null, e.message); fill('dac-mm', null, e.message); }
 }
 function loAtelierReady(btn) {
   var nome = btn.getAttribute('data-name');
@@ -5200,6 +5255,7 @@ function initRangePickers() {
   document.querySelectorAll('.rp-trigger').forEach(t => { t.addEventListener('click', () => rpOpen(t)); rpLabel(t); });
 }
 document.addEventListener('DOMContentLoaded', () => {
+  try { caricaDaConfermare(); setInterval(caricaDaConfermare, 5 * 60 * 1000); } catch (e) {}
   loadMarketplaces();
   // v5.46: i campi data partono da oggi (data locale, non UTC), così il calendario si apre sul mese corrente
   const today = new Date();
@@ -5753,6 +5809,7 @@ export default async function handler(req, res) {
       if (query.get('ordsc')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name createdAt sourceName totalDiscountsSet{ shopMoney{ amount } } discountApplications(first:5){ nodes{ __typename value{ ... on PricingPercentageValue{ percentage } } ... on AutomaticDiscountApplication{ title } ... on DiscountCodeApplication{ code } } } } } }', { q: query.get('ordsc') }));
       if (query.get('sposta')) { const pid = 'gid://shopify/Product/' + query.get('sposta').replace(/\D/g, ''); const da = 'gid://shopify/Collection/' + String(query.get('da')).replace(/\D/g, ''); const a = 'gid://shopify/Collection/' + String(query.get('a')).replace(/\D/g, ''); const r1 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionAddProducts(id:$id, productIds:$p){ userErrors{ message } } }', { id: a, p: [pid] }); const r2 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionRemoveProducts(id:$id, productIds:$p){ job{ id } userErrors{ message } } }', { id: da, p: [pid] }); const chk = await shopifyGraphQL('query($id:ID!){ product(id:$id){ title collections(first:60){ nodes{ handle } } } }', { id: pid }); return res.json({ r1, r2, chk }); }
       if (query.get('riass')) { const r = await riassortimentoBorse(45); return res.json({ totali: r.totali, da: r.da, a: r.a, top: r.righe.slice(0, 15).map(x => [x.titolo, x.sku, x.venduti, x.giacenza, x.da_ordinare, x.costo, x.valore]) }); }
+      if (query.get('dac')) { const r = await ordiniDaConfermare(); return res.json({ duo: r.duo.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), mm: r.mm.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]) }); }
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
       if (query.get('discounts')) return res.json(await shopifyGraphQL('{ discountNodes(first:100, query:"status:active"){ nodes{ id discount{ __typename ... on DiscountAutomaticBasic{ title startsAt endsAt combinesWith{ orderDiscounts productDiscounts shippingDiscounts } customerGets{ value{ ... on DiscountPercentage{ percentage } } items{ __typename ... on DiscountCollections{ collections(first:5){ nodes{ handle productsCount{ count } } } } ... on DiscountProducts{ products(first:3){ nodes{ title } } } } } } ... on DiscountCodeBasic{ title startsAt endsAt } } } } }'));
       if (query.get('coll')) { const h = query.get('coll'); let after = null, out = [], info = null; for (let i = 0; i < 20; i++) { const d = await shopifyGraphQL('query($h:String!,$a:String){ collectionByHandle(handle:$h){ title productsCount{ count } products(first:250, after:$a){ pageInfo{ hasNextPage endCursor } nodes{ title vendor handle status totalInventory productType tags variants(first:1){ nodes{ price compareAtPrice sku } } } } } }', { h, a: after }); const c = d.collectionByHandle; if (!c) return res.json({ error: 'no coll' }); info = { title: c.title, count: c.productsCount?.count }; out = out.concat(c.products.nodes.map(n => ({ t: n.title, v: n.vendor, h: n.handle, s: n.status, q: n.totalInventory, ty: n.productType, p: n.variants.nodes[0]?.price, c: n.variants.nodes[0]?.compareAtPrice, sku: n.variants.nodes[0]?.sku, tg: n.tags.filter(x => /DIFETTO|DUOMO|AMM/i.test(x)).join(',') }))); if (!c.products.pageInfo.hasNextPage) break; after = c.products.pageInfo.endCursor; } return res.json({ info, prodotti: out }); }
@@ -6417,6 +6474,9 @@ export default async function handler(req, res) {
       } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
     }
 
+    if (req.method === 'GET' && path === '/api/da-confermare') {
+      try { return res.json({ success: true, ...(await ordiniDaConfermare()) }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+    }
     if (req.method === 'GET' && path === '/api/riassortimento-borse') {
       try { if (query.get('ricalcola')) { try { await kvSetEx('riass_borse_v1_45', 1, ''); } catch (_) {} } return res.json({ success: true, ...(await riassortimentoBorse(45)) }); }
       catch (error) { return res.status(500).json({ success: false, error: error.message }); }
