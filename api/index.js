@@ -556,7 +556,7 @@ async function ordiniDaConfermare() {
   const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled -tag:'ATELIER READY'`;
   const out = { duo: [], mm: [] }; let after = null;
   for (let i = 0; i < 10; i++) {
-    const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
+    const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } email customer{ email } shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
     const c = d.orders;
     for (const e of (c.edges || [])) {
       const o = e.node;
@@ -564,7 +564,7 @@ async function ordiniDaConfermare() {
       if (/REFUNDED|VOIDED/.test(o.displayFinancialStatus || '')) continue;
       const items = (o.lineItems.edges || []).map(x => x.node).filter(li => (li.currentQuantity ?? li.quantity) > 0);
       const duo = items.filter(li => isDuoSku(li.sku)), mm = items.filter(li => isMMSku(li.sku));
-      const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: o.sourceName || '', tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
+      const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: (() => { try { return riconosciMarketplace({ source_name: o.sourceName || '', tags: (o.tags || []).join(', '), email: o.email || '', customer: o.customer, name: o.name, created_at: o.createdAt, line_items: [], discount_codes: [] }).config.nome; } catch (_) { return o.sourceName || ''; } })(), tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
       const mapIt = arr => arr.map(li => ({ titolo: li.title, sku: li.sku, q: li.currentQuantity ?? li.quantity, img: li.image ? li.image.url + (li.image.url.includes('?') ? '&' : '?') + 'width=120' : null }));
       if (duo.length) out.duo.push({ ...base, articoli: mapIt(duo) });
       if (mm.length) out.mm.push({ ...base, articoli: mapIt(mm) });
