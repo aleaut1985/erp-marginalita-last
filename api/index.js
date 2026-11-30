@@ -657,6 +657,7 @@ async function dhlCreaSpedizione({ prod, collo, riferimento, contenuto, prodotto
 const DHL_LIVE = String(process.env.DHL_LIVE || '') === '1';
 const DUOMO_TRACK_QUEUE = 'duomo_sheet_track_v1';
 const DUOMO_DHL_STORICO = 'duomo_dhl_storico_v1';
+const DUOMO_STATO_QUEUE = 'duomo_sheet_stato_v1';
 const RX_SCARPA = /scarp|shoe|sneaker|stival|boot|sandal|mocassin|d[eé]collet|loafer|pump|slipper|ciabatt|espadrill|ballerin|slingback|mule|derby|oxford|anfibi/i;
 async function dhlSpedisci(opts) {
   if (DHL_LIVE) return dhlCreaSpedizione({ ...opts, prod: true });
@@ -714,7 +715,8 @@ async function creaSpedizioneDuomo({ collo, origine }) {
     if (!test) {
       await Promise.all(st.ordini.map(o => kvSetEx('duomo_dhl_spedito_' + o.oid, 365 * 86400, r.awb)));
       let tq = []; try { tq = JSON.parse((await kvGet(DUOMO_TRACK_QUEUE)) || '[]'); } catch (_) {}
-      st.pezzi.forEach((p, i) => tq.push({ id: r.awb + '-' + i, ordine: p.ordine, sku: p.sku, tracking: r.awb, link: i === 0 ? link : '' }));
+      const wb = 'WAYBILL ' + String(r.awb).replace(/^(\d{2})(\d{4})(\d{4})$/, '$1 $2 $3');
+      st.pezzi.forEach((p, i) => tq.push({ id: r.awb + '-' + i, ordine: p.ordine, sku: p.sku, tracking: wb, link: i === 0 ? link : '' }));
       await kvSetBody(DUOMO_TRACK_QUEUE, JSON.stringify(tq));
       if (DUOMO_SHEET_WEBAPP) { try { await fetch(DUOMO_SHEET_WEBAPP + (DUOMO_SHEET_WEBAPP.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); } catch (e) { console.log('[duomo-dhl webapp]', e.message); } }
       if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Etichetta DHL Duomo creata', message: 'Lettera di vettura ' + r.awb + ' · ' + st.pezzi.length + ' pezzi · ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg', tags: ['package'], priority: 3, click: link }) }); } catch (_) {} }
@@ -745,7 +747,7 @@ async function controllaTrackingDuomo(forza) {
   const kT = 'duomo_dhl_trk_lock';
   if (!forza) { if (await kvGet(kT)) return { saltato: true }; await kvSetEx(kT, 20 * 60, '1'); }
   let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {}
-  const limite = Date.now() - 12 * 86400000; const esiti = []; let cambiato = false;
+  const limite = Date.now() - 12 * 86400000; const esiti = []; let cambiato = false; let avvisaFoglio = false;
   for (const s of storico) {
     if (s.test || s.consegnato || new Date(s.quando).getTime() < limite) continue;
     try {
@@ -756,6 +758,7 @@ async function controllaTrackingDuomo(forza) {
         if (visti.has(chiave)) continue; visti.add(chiave); cambiato = true;
         s.ultimo = (ev.descr || ev.codice) + ' · ' + (ev.data || '') + ' ' + String(ev.ora || '').slice(0, 5) + (ev.luogo ? ' · ' + ev.luogo : '');
         if (ev.codice === 'OK') s.consegnato = true;
+        try { let sq = []; try { sq = JSON.parse((await kvGet(DUOMO_STATO_QUEUE)) || '[]'); } catch (_) {} const gg = String(ev.data || '').split('-').reverse().slice(0, 2).join('/'); sq = sq.filter(x => x.awb !== s.awb); sq.push({ id: s.awb + '-' + Date.now(), awb: s.awb, sent: true, nota: 'DHL: ' + (ev.descr || ev.codice) + ' · ' + gg + ' ' + String(ev.ora || '').slice(0, 5) }); await kvSetBody(DUOMO_STATO_QUEUE, JSON.stringify(sq)); avvisaFoglio = true; } catch (_) {}
         const titolo = DHL_EVENTI_AVVISO[ev.codice] || (DHL_EVENTI_PROBLEMA.has(ev.codice) ? '⚠️ Problema spedizione DHL Duomo' : null);
         if (titolo && NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: 'Lettera di vettura ' + s.awb + ' · ' + s.pezzi + ' pezzi (' + (s.ordini || []).join(', ') + ')\n' + s.ultimo, tags: ['package'], priority: DHL_EVENTI_PROBLEMA.has(ev.codice) ? 5 : 3, click: 'https://www.dhl.com/it-it/home/tracking/tracking-express.html?submit=1&tracking-id=' + s.awb }) }); } catch (_) {} }
       }
@@ -764,6 +767,7 @@ async function controllaTrackingDuomo(forza) {
     } catch (e) { esiti.push({ awb: s.awb, errore: e.message }); }
   }
   if (cambiato) await kvSetBody(DUOMO_DHL_STORICO, JSON.stringify(storico));
+  if (avvisaFoglio && DUOMO_SHEET_WEBAPP) { try { await fetch(DUOMO_SHEET_WEBAPP + (DUOMO_SHEET_WEBAPP.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); } catch (_) {} }
   return { controllate: esiti.length, esiti };
 }
 // v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
@@ -5962,10 +5966,12 @@ export default async function handler(req, res) {
       if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).json({ ok: false });
       let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
       let track = []; try { track = JSON.parse((await kvGet(DUOMO_TRACK_QUEUE)) || '[]'); } catch (_) {}
-      if (req.method === 'GET') { try { await controllaTrackingDuomo(false); } catch (e) { console.log('[dhl trk]', e.message); } return res.json({ ok: true, righe: coda, tracking: track }); }
+      let stati = []; try { stati = JSON.parse((await kvGet(DUOMO_STATO_QUEUE)) || '[]'); } catch (_) {}
+      if (req.method === 'GET') { try { await controllaTrackingDuomo(false); } catch (e) { console.log('[dhl trk]', e.message); } return res.json({ ok: true, righe: coda, tracking: track, stati }); }
       const b = await readJsonBody(req); const ids = new Set((b.ids || []).map(String)); const tids = new Set((b.track_ids || []).map(String));
       const resto = coda.filter(r => !ids.has(String(r.id)));
       await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(resto));
+      const sids = new Set((b.stato_ids || []).map(String)); if (sids.size) { let sq = []; try { sq = JSON.parse((await kvGet(DUOMO_STATO_QUEUE)) || '[]'); } catch (_) {} await kvSetBody(DUOMO_STATO_QUEUE, JSON.stringify(sq.filter(x => !sids.has(String(x.id))))); }
       if (tids.size) { const tr = track.filter(r => !tids.has(String(r.id))); await kvSetBody(DUOMO_TRACK_QUEUE, JSON.stringify(tr)); }
       return res.json({ ok: true, rimaste: resto.length });
     }
