@@ -597,6 +597,7 @@ const MEM_MARG_DAC = new Map();
 // v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
 const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
 const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
+const DUOMO_SHEET_WEBAPP = (process.env.DUOMO_SHEET_WEBAPP || '').trim();
 async function accodaRigheDuomo(orderGid, origine) {
   const oid = String(orderGid).split('/').pop();
   const kDone = 'duomo_sheet_fatto_' + oid;
@@ -615,6 +616,8 @@ async function accodaRigheDuomo(orderGid, origine) {
   coda = coda.filter(r => r.ordine !== o.name).concat(righe.map((r, i) => ({ id: oid + '-' + i, ...r })));
   await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(coda));
   try { await kvSetEx(kDone, 180 * 86400, '1'); } catch (_) {}
+  // avvisa subito il foglio (web app Apps Script), così scrive senza aspettare il controllo orario
+  if (DUOMO_SHEET_WEBAPP) { try { await fetch(DUOMO_SHEET_WEBAPP + (DUOMO_SHEET_WEBAPP.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); } catch (e) { console.log('[duomo-sheet webapp]', e.message); } }
   return { accodate: righe.length };
 }
 function fornitoreSku(sku) { return isMMSku(sku) ? 'MANTOVA MODA' : (isDuoSku(sku) ? 'DUOMO' : ''); }
