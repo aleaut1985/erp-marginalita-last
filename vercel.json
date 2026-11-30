@@ -22,6 +22,10 @@
     {
       "path": "/api/cron/price-alerts",
       "schedule": "11 7 * * *"
+    },
+    {
+      "path": "/api/cron/duomo-dhl",
+      "schedule": "0 9 * * 1-5"
     }
   ]
 }

@@ -653,6 +653,82 @@ async function dhlCreaSpedizione({ prod, collo, riferimento, contenuto, prodotto
   const pdf = dhlTag(r.txt, 'OutputImage');
   return { ok: !!awb, ambiente: prod ? 'produzione' : 'test', http: r.http, awb, pdf, errori: r.errori, ritiro: dhlTag(r.txt, 'DispatchConfirmationNumber'), grezzo: awb ? undefined : r.txt.slice(0, 2000) };
 }
+// v5.88: spedizione giornaliera Duomo → TLuxy (un collo per tutti i pezzi taggati XMAG READY)
+const DHL_LIVE = String(process.env.DHL_LIVE || '') === '1';
+const DUOMO_TRACK_QUEUE = 'duomo_sheet_track_v1';
+const DUOMO_DHL_STORICO = 'duomo_dhl_storico_v1';
+const RX_SCARPA = /scarp|shoe|sneaker|stival|boot|sandal|mocassin|d[eé]collet|loafer|pump|slipper|ciabatt|espadrill|ballerin|slingback|mule|derby|oxford|anfibi/i;
+async function dhlSpedisci(opts) {
+  if (DHL_LIVE) return dhlCreaSpedizione({ ...opts, prod: true });
+  DHL_INCROCIO = true; // finché la produzione non è attiva: chiavi di produzione sul server di test DHL
+  try { const r = await dhlCreaSpedizione({ ...opts, prod: true }); r.ambiente = 'test'; return r; } finally { DHL_INCROCIO = false; }
+}
+function dhlFirmaLink(awb) { return crypto.createHmac('sha256', AUTH_SECRET).update('dhl-label:' + awb).digest('hex').slice(0, 24); }
+function dhlLinkEtichetta(awb) { return ERP_PUBLIC_URL + '/api/duomo-dhl/etichetta?awb=' + encodeURIComponent(awb) + '&t=' + dhlFirmaLink(awb); }
+function propostaColloDuomo(pezzi) {
+  const n = pezzi.length; if (!n) return null;
+  const scarpe = pezzi.filter(p => p.scarpa).length;
+  let c;
+  if (n === 1 && scarpe === 1) c = { nome: 'Scatola scarpe', l: 36, w: 25, h: 16 };
+  else if (n <= 10) c = { nome: 'Box standard', l: 40, w: 40, h: 30 };
+  else c = { nome: 'Box grande', l: 60, w: 40, h: 40 };
+  const peso = Math.max(1, Math.ceil(scarpe * 1.5 + (n - scarpe) * 0.8 + 0.5));
+  return { ...c, peso, pezzi: n, scarpe };
+}
+async function pezziDuomoDaSpedire() {
+  const d = await shopifyGraphQL('query($q:String){ orders(first:100, query:$q, sortKey:CREATED_AT){ nodes{ id name createdAt cancelledAt displayFulfillmentStatus tags lineItems(first:50){ nodes{ sku quantity currentQuantity title image{ url } product{ title productType tags metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { q: "tag:'XMAG READY' created_at:>=2026-11-29" });
+  const ordini = (d?.orders?.nodes || []).filter(o => !o.cancelledAt && o.displayFulfillmentStatus !== 'FULFILLED' && !(o.tags || []).some(t => /^DUO NOT ORDERED$/i.test(String(t).trim())));
+  const spediti = await Promise.all(ordini.map(o => kvGet('duomo_dhl_spedito_' + String(o.id).split('/').pop()).catch(() => null)));
+  const pezzi = [], inclusi = [];
+  ordini.forEach((o, k) => {
+    if (spediti[k]) return;
+    const oid = String(o.id).split('/').pop(); let quanti = 0;
+    (o.lineItems?.nodes || []).filter(li => isDuoSku(li.sku) && (li.currentQuantity ?? li.quantity) > 0).forEach(li => {
+      const q = li.currentQuantity ?? li.quantity;
+      const testo = [li.product?.productType, (li.product?.tags || []).join(' '), li.product?.title || li.title].join(' ');
+      for (let i = 0; i < q; i++) { pezzi.push({ oid, ordine: o.name, sku: li.sku, mpn: li.product?.metafield?.value || '', articolo: li.product?.title || li.title, img: li.image?.url || '', tipo: li.product?.productType || '', scarpa: RX_SCARPA.test(testo) }); quanti++; }
+    });
+    if (quanti) inclusi.push({ oid, ordine: o.name, creato: o.createdAt, pezzi: quanti });
+  });
+  return { pezzi, ordini: inclusi, proposta: propostaColloDuomo(pezzi) };
+}
+async function creaSpedizioneDuomo({ collo, origine }) {
+  const lock = 'duomo_dhl_lock';
+  if (await kvGet(lock)) throw new Error('Una spedizione è già in creazione, riprova tra un minuto');
+  await kvSetEx(lock, 60, '1');
+  try {
+    const st = await pezziDuomoDaSpedire();
+    if (!st.pezzi.length) throw new Error('Nessun pezzo Duomo da spedire');
+    const c = { ...(st.proposta || {}), ...(collo || {}) };
+    ['l', 'w', 'h', 'peso'].forEach(k => { c[k] = Number(c[k]); if (!(c[k] > 0)) throw new Error('Misura non valida: ' + k); });
+    c.l = Math.round(c.l); c.w = Math.round(c.w); c.h = Math.round(c.h); c.peso = Math.round(c.peso * 10) / 10;
+    const oggi = new Date().toLocaleDateString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit' });
+    const r = await dhlSpedisci({ collo: c, riferimento: 'DUOMO ' + oggi + ' ' + st.pezzi.length + 'pz', contenuto: 'Abbigliamento e accessori moda' });
+    if (!r.ok) return { ok: false, errori: r.errori, grezzo: r.grezzo };
+    const test = r.ambiente !== 'produzione';
+    await kvSetEx('dhl_label_' + r.awb, 120 * 86400, r.pdf);
+    const link = dhlLinkEtichetta(r.awb);
+    const rec = { awb: r.awb, test, quando: new Date().toISOString(), origine: origine || '', collo: c, ordini: st.ordini.map(o => o.ordine), pezzi: st.pezzi.length, link };
+    let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {}
+    storico.unshift(rec); await kvSetBody(DUOMO_DHL_STORICO, JSON.stringify(storico.slice(0, 40)));
+    if (!test) {
+      await Promise.all(st.ordini.map(o => kvSetEx('duomo_dhl_spedito_' + o.oid, 365 * 86400, r.awb)));
+      let tq = []; try { tq = JSON.parse((await kvGet(DUOMO_TRACK_QUEUE)) || '[]'); } catch (_) {}
+      st.pezzi.forEach((p, i) => tq.push({ id: r.awb + '-' + i, ordine: p.ordine, sku: p.sku, tracking: r.awb, link: i === 0 ? link : '' }));
+      await kvSetBody(DUOMO_TRACK_QUEUE, JSON.stringify(tq));
+      if (DUOMO_SHEET_WEBAPP) { try { await fetch(DUOMO_SHEET_WEBAPP + (DUOMO_SHEET_WEBAPP.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); } catch (e) { console.log('[duomo-dhl webapp]', e.message); } }
+      if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Etichetta DHL Duomo creata', message: 'Lettera di vettura ' + r.awb + ' · ' + st.pezzi.length + ' pezzi · ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg', tags: ['package'], priority: 3, click: link }) }); } catch (_) {} }
+    }
+    return { ok: true, test, awb: r.awb, link, collo: c, pezzi: st.pezzi.length, ordini: rec.ordini };
+  } finally { try { await kvSetEx(lock, 1, ''); } catch (_) {} }
+}
+async function avvisoSpedizioneDuomo() {
+  const st = await pezziDuomoDaSpedire();
+  if (!st.pezzi.length || !NTFY_TOPIC) return { pezzi: st.pezzi.length, avviso: false };
+  const p = st.proposta;
+  await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Spedizione Duomo da creare', message: st.pezzi.length + ' pezzi da ' + st.ordini.length + ' ordini. Collo proposto: ' + p.nome + ' ' + p.l + '×' + p.w + '×' + p.h + ' cm, ' + p.peso + ' kg. Tocca per controllare e creare l’etichetta.', tags: ['package'], priority: 4, click: ERP_PUBLIC_URL + '/#spedizione-duomo' }) });
+  return { pezzi: st.pezzi.length, avviso: true };
+}
 // v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
 const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
 const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
@@ -3205,6 +3281,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .dac-it { display: flex; gap: 8px; align-items: center; font-size: 0.76rem; } .dac-it img, .dac-it i { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--gray-100); flex: none; display: block; } .dac-it div { min-width: 0; } .dac-it small { display: block; color: var(--gray-500); font-size: 0.68rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dac-m { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; } .dac-m.ok { color: var(--green-dark); } .dac-m.mid { color: #8B6914; } .dac-m.low { color: #B42318; } .dac-m.na { color: var(--gray-500); font-weight: 500; }
   .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
+  .sdh { border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; margin: 0 0 16px; overflow: hidden; }
+  .sdh-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; } .sdh-top b { font-size: 0.86rem; font-weight: 600; } .sdh-top small { display: block; font-size: 0.68rem; color: var(--gray-500); }
+  .sdh-n { font-size: 1.2rem; font-weight: 600; min-width: 34px; text-align: center; padding: 2px 10px; border-radius: 999px; background: var(--gray-100); } .sdh-n.on { background: #FFF4E5; color: #8B4A00; }
+  .sdh-sec { border-top: 1px solid var(--gray-100); padding: 10px 14px; display: grid; gap: 8px; }
+  .sdh-pz { display: grid; gap: 6px; max-height: 260px; overflow-y: auto; }
+  .sdh-pre { display: flex; flex-wrap: wrap; gap: 6px; } .sdh-pre button { border: 1px solid var(--gray-200, #e8e2d6); background: #fff; border-radius: 999px; padding: 6px 12px; font-size: 0.76rem; cursor: pointer; } .sdh-pre button.on { background: #1a1a1a; color: #fff; border-color: #1a1a1a; }
+  .sdh-mis { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 6px; } .sdh-mis label { font-size: 0.66rem; color: var(--gray-500); display: grid; gap: 2px; } .sdh-mis input { font: inherit; font-size: 0.86rem; padding: 7px 8px; border: 1px solid var(--gray-200, #e8e2d6); border-radius: 8px; width: 100%; box-sizing: border-box; }
+  .sdh-go { background: #D40511; color: #fff; border: 0; border-radius: 10px; padding: 11px 14px; font-weight: 600; font-size: 0.86rem; cursor: pointer; } .sdh-go:disabled { opacity: .5; }
+  .sdh-ok { font-size: 0.8rem; background: var(--green-light, #E8F5EC); border-radius: 10px; padding: 10px 12px; } .sdh-ok a { font-weight: 600; }
+  .sdh-test { display: inline-block; font-size: 0.62rem; font-weight: 700; letter-spacing: .04em; background: #FFF4E5; color: #8B4A00; border-radius: 4px; padding: 1px 5px; margin-left: 6px; vertical-align: middle; }
+  .sdh-st { font-size: 0.74rem; color: var(--gray-700); display: flex; justify-content: space-between; gap: 8px; } .sdh-st span { color: var(--gray-500); }
   @media (max-width: 640px) { .dac { grid-template-columns: 1fr; } }
   .last-orders { margin: -12px 0 24px; border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; overflow: hidden; }
   .lo-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; font-size: 0.8rem; color: var(--gray-700); letter-spacing: 0.02em; border-bottom: 1px solid var(--gray-200, #e8e2d6); }
@@ -3443,6 +3530,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="oggi-kpi pos" id="kpi-netto-box"><div class="ch-lab">Margine netto</div><div class="oggi-val" id="netto">—</div><div class="oggi-sub" id="margine-sub">—</div></div>
       </div>
       <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
+      <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
       <div class="traffic" id="traffic-box" hidden></div>
       <div class="oggi-ieri" id="perf-ieri"></div>
       <details class="kpi-more"><summary><span>IVA e costi</span><span class="kpi-more-val" id="kpi-more-val" style="color:var(--gray-700)"></span></summary>
@@ -3787,6 +3875,48 @@ function loAtelierBtn(o) {
   var n = String(o.name || ('#' + o.order_number)).replace(/[&<>"']/g, '');
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato ad Atelier</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" onclick="loAtelierReady(this)">Invia ad Atelier (tag ATELIER READY)</button></div>';
+}
+// v5.88: spedizione Duomo → TLuxy (etichetta DHL unica)
+var SDH = { d: null, collo: null };
+var SDH_PRESET = [{ nome: 'Scatola scarpe', l: 36, w: 25, h: 16 }, { nome: 'Box standard', l: 40, w: 40, h: 30 }, { nome: 'Box grande', l: 60, w: 40, h: 40 }];
+function sdhEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (x) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[x]; }); }
+async function caricaSpedizioneDuomo() {
+  var body = document.getElementById('sdh-body'), n = document.getElementById('sdh-n'); if (!body) return;
+  try {
+    var d = await fetchNoCache('/api/duomo-dhl'); if (!d.success) throw new Error(d.error || 'errore'); SDH.d = d;
+    n.textContent = d.pezzi.length; n.className = 'sdh-n' + (d.pezzi.length ? ' on' : '');
+    document.getElementById('sdh-sub').innerHTML = 'Un collo DHL con tutti i pezzi confermati (XMAG READY)' + (d.live ? '' : '<span class="sdh-test">MODALITÀ TEST</span>');
+    var h = '';
+    if (!d.pezzi.length) h += '<div class="dac-empty">Nessun pezzo da spedire.</div>';
+    else {
+      h += '<div class="sdh-sec"><div class="sdh-pz">' + d.pezzi.map(function (p) { return '<div class="dac-it">' + (p.img ? '<img src="' + sdhEsc(p.img) + '" alt="" loading="lazy">' : '<i></i>') + '<div>' + sdhEsc(p.articolo) + (p.scarpa ? ' 👟' : '') + '<small>' + sdhEsc(p.ordine) + ' · ' + sdhEsc(p.sku) + '</small></div></div>'; }).join('') + '</div></div>';
+      var pr = d.proposta; SDH.collo = { nome: pr.nome, l: pr.l, w: pr.w, h: pr.h, peso: pr.peso };
+      h += '<div class="sdh-sec"><div class="dac-l">Collo<small>Proposta in base a ' + pr.pezzi + ' pezzi' + (pr.scarpe ? ' (' + pr.scarpe + ' scarpe)' : '') + ' · puoi cambiarla</small></div>'
+        + '<div class="sdh-pre">' + SDH_PRESET.map(function (x, i) { return '<button type="button" data-i="' + i + '" class="' + (x.nome === pr.nome ? 'on' : '') + '" onclick="sdhPreset(this)">' + x.nome + ' ' + x.l + '×' + x.w + '×' + x.h + '</button>'; }).join('') + '</div>'
+        + '<div class="sdh-mis"><label>Lungh. cm<input id="sdh-l" type="number" inputmode="numeric" value="' + pr.l + '"></label><label>Largh. cm<input id="sdh-w" type="number" inputmode="numeric" value="' + pr.w + '"></label><label>Alt. cm<input id="sdh-h" type="number" inputmode="numeric" value="' + pr.h + '"></label><label>Peso kg<input id="sdh-p" type="number" inputmode="decimal" step="0.5" value="' + pr.peso + '"></label></div>'
+        + '<button type="button" class="sdh-go" id="sdh-go" onclick="sdhCrea()">Crea etichetta DHL' + (d.live ? '' : ' (test)') + '</button><div id="sdh-res"></div></div>';
+    }
+    if (d.storico && d.storico.length) h += '<div class="sdh-sec"><div class="dac-l">Ultime etichette</div>' + d.storico.map(function (r) { var q = new Date(r.quando); return '<div class="sdh-st"><a href="' + sdhEsc(r.link) + '" target="_blank" rel="noopener">' + sdhEsc(r.awb) + '</a>' + (r.test ? '<span class="sdh-test">TEST</span>' : '') + '<span>' + q.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + q.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) + ' · ' + r.pezzi + ' pz</span></div>'; }).join('') + '</div>';
+    body.innerHTML = h;
+  } catch (e) { n.textContent = '!'; body.innerHTML = '<div class="dac-empty">Errore: ' + sdhEsc(e.message) + '</div>'; }
+}
+function sdhPreset(btn) {
+  var x = SDH_PRESET[Number(btn.getAttribute('data-i'))];
+  document.querySelectorAll('.sdh-pre button').forEach(function (b) { b.className = ''; }); btn.className = 'on';
+  document.getElementById('sdh-l').value = x.l; document.getElementById('sdh-w').value = x.w; document.getElementById('sdh-h').value = x.h; SDH.collo.nome = x.nome;
+}
+function sdhCrea() {
+  var c = { nome: SDH.collo ? SDH.collo.nome : '', l: document.getElementById('sdh-l').value, w: document.getElementById('sdh-w').value, h: document.getElementById('sdh-h').value, peso: document.getElementById('sdh-p').value };
+  var live = SDH.d && SDH.d.live, np = SDH.d ? SDH.d.pezzi.length : 0;
+  if (!confirm('Creo ' + (live ? 'l’etichetta DHL' : 'un’etichetta DHL di PROVA') + ' per ' + np + ' pezzi, collo ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg?')) return;
+  var btn = document.getElementById('sdh-go'), res = document.getElementById('sdh-res'); btn.disabled = true; btn.textContent = 'Creo l’etichetta…';
+  fetch('/api/duomo-dhl/crea', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.success) { res.innerHTML = '<div class="sdh-ok">✓ Lettera di vettura <b>' + sdhEsc(d.awb) + '</b>' + (d.test ? ' <span class="sdh-test">TEST · non valida</span>' : ' · tracking scritto nel foglio') + '<br><a href="' + sdhEsc(d.link) + '" target="_blank" rel="noopener">Apri etichetta PDF</a></div>'; btn.textContent = 'Fatto'; if (!d.test) setTimeout(caricaSpedizioneDuomo, 1500); else { btn.disabled = false; btn.textContent = 'Crea etichetta DHL (test)'; } }
+      else { btn.disabled = false; btn.textContent = 'Riprova'; res.innerHTML = '<div class="dac-empty">Errore: ' + sdhEsc(d.error || (d.errori || []).join(' · ') || 'DHL non ha risposto') + '</div>'; }
+    })
+    .catch(function (e) { btn.disabled = false; btn.textContent = 'Riprova'; res.innerHTML = '<div class="dac-empty">Errore di rete</div>'; });
 }
 // v5.81: ordini Duomo / Mantova Moda da spedire senza tag
 async function caricaDaConfermare() {
@@ -5391,6 +5521,7 @@ function initRangePickers() {
 }
 document.addEventListener('DOMContentLoaded', () => {
   try { caricaDaConfermare(); setInterval(caricaDaConfermare, 5 * 60 * 1000); } catch (e) {}
+  try { caricaSpedizioneDuomo(); setInterval(caricaSpedizioneDuomo, 5 * 60 * 1000); if (location.hash === '#spedizione-duomo') setTimeout(function () { var el = document.getElementById('spedizione-duomo'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 800); } catch (e) {}
   loadMarketplaces();
   // v5.46: i campi data partono da oggi (data locale, non UTC), così il calendario si apre sul mese corrente
   const today = new Date();
@@ -5793,10 +5924,12 @@ export default async function handler(req, res) {
       const tok = String(req.headers['x-token'] || query.get('token') || '');
       if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).json({ ok: false });
       let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
-      if (req.method === 'GET') return res.json({ ok: true, righe: coda });
-      const b = await readJsonBody(req); const ids = new Set((b.ids || []).map(String));
+      let track = []; try { track = JSON.parse((await kvGet(DUOMO_TRACK_QUEUE)) || '[]'); } catch (_) {}
+      if (req.method === 'GET') return res.json({ ok: true, righe: coda, tracking: track });
+      const b = await readJsonBody(req); const ids = new Set((b.ids || []).map(String)); const tids = new Set((b.track_ids || []).map(String));
       const resto = coda.filter(r => !ids.has(String(r.id)));
       await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(resto));
+      if (tids.size) { const tr = track.filter(r => !tids.has(String(r.id))); await kvSetBody(DUOMO_TRACK_QUEUE, JSON.stringify(tr)); }
       return res.json({ ok: true, rimaste: resto.length });
     }
     if (req.method === 'POST' && path === UPD_WEBHOOK_PATH) {
@@ -5958,6 +6091,17 @@ export default async function handler(req, res) {
       return res.status(200).send(pagina('<h1>Imposta la password dell’ERP TLuxy</h1><p>Scegli la tua password. Il tuo nome utente sarà <b>' + email + '</b>.</p>' + (errore ? '<div class="err">' + errore + '</div>' : '') + '<form method="post" action="/benvenuto"><input type="hidden" name="t" value="' + t + '"><label>Password (almeno 10 caratteri)</label><input type="password" name="password" required minlength="10" autocomplete="new-password"><label>Ripetila</label><input type="password" name="password2" required minlength="10" autocomplete="new-password"><button>Imposta password</button></form>'));
     }
     // v5.79.1: diagnosi ATELIER READY senza scrivere (solo CRON_SECRET)
+    if (req.method === 'GET' && path === '/api/duomo-dhl/etichetta') {
+      const awb = String(query.get('awb') || '').replace(/\D/g, ''); const t = String(query.get('t') || '');
+      if (!awb || t.length !== 24 || !crypto.timingSafeEqual(Buffer.from(t), Buffer.from(dhlFirmaLink(awb)))) return res.status(403).send('Link non valido');
+      const b64 = await kvGet('dhl_label_' + awb); if (!b64) return res.status(404).send('Etichetta non trovata');
+      res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', 'inline; filename="DHL-' + awb + '.pdf"');
+      return res.status(200).send(Buffer.from(b64, 'base64'));
+    }
+    if (req.method === 'GET' && path === '/api/cron/duomo-dhl') {
+      if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
+      try { return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()) }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+    }
     if (req.method === 'GET' && path === '/api/atelier-diag') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
       if (query.get('offerte')) { const kv = async (cmd) => (await (await fetch(KV_REST_API_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + KV_REST_API_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) })).json()).result; let cur = '0', keys = []; do { const r = await kv(['SCAN', cur, 'MATCH', 'pa:offer:*', 'COUNT', '500']); cur = r[0]; keys = keys.concat(r[1]); } while (cur !== '0' && keys.length < 2000); const out = []; for (const k of keys) { try { const o = JSON.parse(await kv(['GET', k])); out.push({ email: o.email, title: o.title, nuovo: o.nuovo, prezzo: o.prezzo, creata: o.creata, scade: o.scade, email_inviata: o.email_inviata, email_errore: o.email_errore, code: o.code }); } catch (_) {} } out.sort((a, b) => String(b.creata).localeCompare(String(a.creata))); return res.json(out.slice(0, 15)); }
@@ -5973,6 +6117,7 @@ export default async function handler(req, res) {
       if (query.get('testriga')) { let c = []; try { c = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {} c.push({ id: 'test-' + Date.now(), data: new Date().toLocaleDateString('it-IT', { timeZone: 'Europe/Rome' }), ordine: 'PROVA ERP', mpn: '-', sku: 'PROVA', articolo: 'Riga di prova collegamento ERP (cancellare)', firma: '🤖 ERP prova' }); await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(c)); let wa = 'no webapp'; if (DUOMO_SHEET_WEBAPP) { try { const r = await fetch(DUOMO_SHEET_WEBAPP + '?token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); wa = r.status + ' ' + (await r.text()).slice(0, 80); } catch (e) { wa = 'err ' + e.message; } } return res.json({ ok: true, coda: c.length, webapp: wa }); }
       if (query.get('dhl')) { const prod = query.get('prod') === '1'; const collo = { peso: Number(query.get('peso') || 3), l: Number(query.get('l') || 40), w: Number(query.get('w') || 30), h: Number(query.get('h') || 20) }; if (query.get('dhl') === 'info') { const f = (v) => { v = String(v || ''); return { len: v.length, spazi: v !== v.trim(), virgolette: /^["']|["']$/.test(v.trim()), tipo: /^\d+$/.test(v.trim()) ? 'numeri' : (/^[A-Za-z0-9]+$/.test(v.trim()) ? 'alfanum' : 'altro'), spazio_interno: /\s/.test(v.trim()), due_punti: v.includes(':'), a_capo: /[\r\n]/.test(v), cifre: (v.match(/\d/g) || []).length, lettere: (v.match(/[A-Za-z]/g) || []).length, simboli: (v.match(/[^A-Za-z0-9\s]/g) || []).join('').replace(/(.)(?=.*\1)/g, '') }; }; const e = process.env; const rest = async (pr) => { const u = String((pr ? e.DHL_XML_SITEID : e.DHL_XML_SITEID_TEST) || '').trim(), pw = String((pr ? e.DHL_XML_PASSWORD : e.DHL_XML_PASSWORD_TEST) || '').trim(); const base = pr ? 'https://express.api.dhl.com/mydhlapi' : 'https://express.api.dhl.com/mydhlapi/test'; try { const r = await fetch(base + '/address-validate?type=delivery&countryCode=IT&postalCode=80134&cityName=Napoli', { headers: { Authorization: 'Basic ' + Buffer.from(u + ':' + pw).toString('base64') } }); return r.status + ' ' + (await r.text()).slice(0, 200); } catch (x) { return 'err ' + x.message; } }; return res.json({ site_test: f(e.DHL_XML_SITEID_TEST), pass_test: f(e.DHL_XML_PASSWORD_TEST), site: f(e.DHL_XML_SITEID), pass: f(e.DHL_XML_PASSWORD), account: f(e.DHL_ACCOUNT), rest_test: await rest(false), rest_prod: await rest(true) }); }
       if (query.get('dhl') === 'cap') { DHL_INCROCIO = query.get('x') === '1'; try { return res.json(await dhlCapability(prod, collo)); } finally { DHL_INCROCIO = false; } } if (query.get('dhl') === 'ship') { if ((query.get('x') === '1' ? !prod : prod) && query.get('conferma') !== 'SI') return res.json({ ok: false, error: 'produzione richiede conferma=SI' }); DHL_INCROCIO = query.get('x') === '1'; try { const r = await dhlCreaSpedizione({ prod, collo, riferimento: query.get('rif') || 'PROVA ERP', prodotto: query.get('pc') || 'N' }); return res.json(r); } finally { DHL_INCROCIO = false; } } }
+      if (query.get('sped')) { const st = await pezziDuomoDaSpedire(); return res.json({ proposta: st.proposta, ordini: st.ordini, pezzi: st.pezzi.map(p => [p.ordine, p.sku, p.articolo, p.tipo, p.scarpa]) }); }
       if (query.get('locs')) return res.json(await shopifyGraphQL('{ shop { name billingAddress { address1 address2 city zip province country phone company } } locations(first:10){ nodes{ name isActive address{ address1 address2 city zip province country phone } } } }'));
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
       if (query.get('discounts')) return res.json(await shopifyGraphQL('{ discountNodes(first:100, query:"status:active"){ nodes{ id discount{ __typename ... on DiscountAutomaticBasic{ title startsAt endsAt combinesWith{ orderDiscounts productDiscounts shippingDiscounts } customerGets{ value{ ... on DiscountPercentage{ percentage } } items{ __typename ... on DiscountCollections{ collections(first:5){ nodes{ handle productsCount{ count } } } } ... on DiscountProducts{ products(first:3){ nodes{ title } } } } } } ... on DiscountCodeBasic{ title startsAt endsAt } } } } }'));
@@ -6638,6 +6783,12 @@ export default async function handler(req, res) {
       } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
     }
 
+    if (req.method === 'GET' && path === '/api/duomo-dhl') {
+      try { const st = await pezziDuomoDaSpedire(); let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {} return res.json({ success: true, live: DHL_LIVE, ...st, storico: storico.slice(0, 8) }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+    }
+    if (req.method === 'POST' && path === '/api/duomo-dhl/crea') {
+      try { const b = await readJsonBody(req); const u = getAuthenticatedUser(req); const r = await creaSpedizioneDuomo({ collo: { l: b.l, w: b.w, h: b.h, peso: b.peso, nome: b.nome }, origine: 'ERP ' + (u?.email || u?.user || '') }); return res.json({ success: !!r.ok, ...r }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+    }
     if (req.method === 'GET' && path === '/api/da-confermare') {
       try { return res.json({ success: true, ...(await ordiniDaConfermare()) }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
     }
