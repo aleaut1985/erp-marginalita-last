@@ -603,7 +603,7 @@ const DHL_ENV = (prod) => ({
   account: String(process.env.DHL_ACCOUNT || '').trim()
 });
 const DHL_MITTENTE = { azienda: 'IL DUOMO SRL', persona: 'IL DUOMO SRL', via: 'Via Cameri 20/c', citta: 'Novara', cap: '28100', tel: '+393928275420' };
-const DHL_DESTINATARIO_DEF = { azienda: 'Middle Investments SRL', persona: 'T.Luxy', via: 'Via Alessandro Manzoni 112', citta: 'Napoli', cap: '80134', tel: '+390817148338' };
+const DHL_DESTINATARIO_DEF = { azienda: 'TRADE LUX ITALIA SRL', persona: 'T.Luxy', via: 'Via Manzoni 112B', citta: 'Napoli', cap: '80123', tel: '+390817148338' };
 function dhlEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function dhlTag(xml, t) { const m = String(xml).match(new RegExp('<' + t + '>([\\s\\S]*?)</' + t + '>')); return m ? m[1] : null; }
 function dhlTags(xml, t) { return [...String(xml).matchAll(new RegExp('<' + t + '>([\\s\\S]*?)</' + t + '>', 'g'))].map(m => m[1]); }
