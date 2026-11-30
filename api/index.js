@@ -744,7 +744,7 @@ async function accodaRigheDuomo(orderGid, origine) {
   const righe = [];
   (o.lineItems.edges || []).map(e => e.node).filter(li => isDuoSku(li.sku) && (li.currentQuantity ?? li.quantity) > 0).forEach(li => {
     const q = li.currentQuantity ?? li.quantity;
-    for (let i = 0; i < q; i++) righe.push({ data, ordine: o.name, mpn: li.product?.metafield?.value || '', sku: li.sku, articolo: li.product?.title || '', firma: '🤖 ERP ' + ora + (origine ? ' · ' + origine : '') });
+    for (let i = 0; i < q; i++) righe.push({ data, ordine: o.name, mpn: li.product?.metafield?.value || '', sku: li.sku, articolo: li.product?.title || '', firma: 'Scritto da ERP TLuxy · ' + ora });
   });
   if (!righe.length) return { vuoto: true };
   let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
