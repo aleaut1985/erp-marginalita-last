@@ -557,7 +557,7 @@ async function riassortimentoBorse(giorni = 45) {
 async function ordiniDaConfermare() {
   const da = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
   const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled`;
-  const out = { duo: [], mm: [] }; let after = null;
+  const out = { duo: [], mm: [], duo_ko: [] }; let after = null;
   for (let i = 0; i < 10; i++) {
     const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } email shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
     const c = d.orders;
@@ -570,13 +570,15 @@ async function ordiniDaConfermare() {
       const duo = items.filter(li => isDuoSku(li.sku)), mm = items.filter(li => isMMSku(li.sku));
       const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: (() => { try { return riconosciMarketplace({ source_name: o.sourceName || '', tags: (o.tags || []).join(', '), email: o.email || "", name: o.name, created_at: o.createdAt, line_items: [], discount_codes: [] }).config.nome; } catch (_) { return o.sourceName || ''; } })(), tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
       const mapIt = arr => arr.map(li => ({ titolo: li.title, sku: li.sku, q: li.currentQuantity ?? li.quantity, img: li.image ? li.image.url + (li.image.url.includes('?') ? '&' : '?') + 'width=120' : null }));
-      if (duo.length && !okDuo) out.duo.push({ ...base, articoli: mapIt(duo) });
+      const koDuo = TG.includes('DUO NOT ORDERED');
+      if (duo.length && koDuo) out.duo_ko.push({ ...base, articoli: mapIt(duo) });
+      if (duo.length && !okDuo && !koDuo) out.duo.push({ ...base, articoli: mapIt(duo) });
       if (mm.length && !okMM) out.mm.push({ ...base, articoli: mapIt(mm) });
     }
     if (!c.pageInfo.hasNextPage) break; after = c.pageInfo.endCursor;
   }
   // margine per ordine (stesso calcolo della notifica), con cache 10 min
-  const tutti = [...out.duo, ...out.mm]; const ids = [...new Set(tutti.map(o => o.oid))].filter(id => !MEM_MARG_DAC.has(id) || Date.now() - MEM_MARG_DAC.get(id).t > 600000);
+  const tutti = [...out.duo, ...out.mm, ...out.duo_ko]; const ids = [...new Set(tutti.map(o => o.oid))].filter(id => !MEM_MARG_DAC.has(id) || Date.now() - MEM_MARG_DAC.get(id).t > 600000);
   if (ids.length) {
     try {
       const token = await getShopifyAccessToken();
@@ -2450,6 +2452,32 @@ async function assicuraWebhookOrdini() {
   return { creato: c.ok, status: c.status, risposta: cj };
 }
 
+// v5.84: ordini Duomo tornati con tag DUO NOT ORDERED (articolo non più disponibile) → notifica una volta
+const UPD_WEBHOOK_PATH = '/api/webhooks/orders-updated';
+async function assicuraWebhookOrdiniAggiornati() {
+  const token = await getShopifyAccessToken();
+  const address = ERP_PUBLIC_URL + UPD_WEBHOOK_PATH;
+  const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2024-01/webhooks.json?topic=orders/updated`, { headers: { 'X-Shopify-Access-Token': token } });
+  const j = await r.json();
+  const esistente = (j.webhooks || []).find(w => w.address === address);
+  if (esistente) return { gia_presente: true, id: esistente.id };
+  const c = await fetch(`https://${SHOPIFY_STORE}/admin/api/2024-01/webhooks.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ webhook: { topic: 'orders/updated', address, format: 'json' } }) });
+  return { creato: c.ok, status: c.status, risposta: await c.json() };
+}
+async function gestisciDuoNotOrdered(ordine) {
+  const tags = String(ordine.tags || '').split(',').map(t => t.trim().toUpperCase());
+  if (!tags.includes('DUO NOT ORDERED') || ordine.cancelled_at) return 'skip';
+  const k = 'duo_not_ordered_avvisato_' + ordine.id;
+  try { if (await kvGet(k)) return 'gia'; await kvSetEx(k, 90 * 86400, '1'); } catch (_) {}
+  const duo = (ordine.line_items || []).filter(li => isDuoSku(li.sku));
+  const eur = n => '€' + Math.round(parseFloat(n) || 0).toLocaleString('it-IT');
+  const mp = (() => { try { return riconosciMarketplace(ordine).config.nome; } catch (_) { return ordine.source_name || ''; } })();
+  const titolo = '⚠️ DUOMO NON ORDINATO · ' + ordine.name + ' · ' + mp;
+  const testo = 'Il Duomo non ha potuto ordinare (articolo non più disponibile):\n' + duo.map(li => '• ' + li.title + (li.variant_title ? ' (' + li.variant_title + ')' : '') + ' · ' + li.sku).join('\n') + '\nTotale ordine ' + eur(ordine.total_price) + '. Da gestire: cancellare l’ordine o trovare il pezzo.';
+  try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo, tags: ['warning'], priority: 5, click: ERP_PUBLIC_URL + '/' }) }); } catch (_) {}
+  return 'notificato';
+}
+
 // ============ v5.57 GIGLIO → SHOPIFY: import automatico ordini (portale supplier.giglio.com) ============
 // Legge gli ordini "waiting" della boutique TLuxy su api.giglio.com e crea in Shopify un ordine per ogni ordine Giglio
 // (cliente Giglio.com S.p.a., tag = numero ordine Giglio come nell'inserimento manuale, nota GIGLIO / n° / data / DDT).
@@ -3080,7 +3108,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   @media (max-width: 520px) { .traffic .nl-cmp { grid-template-columns: 1fr; } }
   .traffic .t-err { grid-column: 1 / -1; font-size: 0.75rem; color: var(--gray-500); }
   .perf-grid { margin: 0 0 4px; } #perf-ieri { margin: 8px 0 12px; } #perf-ieri:empty { display: none; } .perf-range { margin-bottom: 14px; }
-  .dac { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; margin: 0 0 16px; align-items: start; }
+  .dac { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; margin: 0 0 16px; align-items: start; }
   .dac-g { border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; overflow: hidden; }
   .dac-g > summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; } .dac-g > summary::-webkit-details-marker { display: none; }
   .dac-l { font-size: 0.84rem; font-weight: 600; } .dac-l small { display: block; font-size: 0.66rem; font-weight: 400; color: var(--gray-500); }
@@ -3328,7 +3356,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="oggi-kpi dark"><div class="ch-lab">Incassato</div><div class="oggi-val" id="lordo">—</div><div class="oggi-sub" id="ordini-count">— ordini</div></div>
         <div class="oggi-kpi pos" id="kpi-netto-box"><div class="ch-lab">Margine netto</div><div class="oggi-val" id="netto">—</div><div class="oggi-sub" id="margine-sub">—</div></div>
       </div>
-      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
+      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="traffic" id="traffic-box" hidden></div>
       <div class="oggi-ieri" id="perf-ieri"></div>
       <details class="kpi-more"><summary><span>IVA e costi</span><span class="kpi-more-val" id="kpi-more-val" style="color:var(--gray-700)"></span></summary>
@@ -3689,11 +3717,11 @@ async function caricaDaConfermare() {
       var mg = o.margine == null ? '' : '<div class="dac-m ' + (o.costo_mancante ? 'na' : (o.pct >= 15 ? 'ok' : (o.pct >= 8 ? 'mid' : 'low'))) + '">€' + Number(o.incasso || 0).toLocaleString('it-IT') + ' · margine ' + (o.costo_mancante ? 'n.d. (costo mancante)' : (o.margine < 0 ? '−' : '+') + '€' + Math.abs(o.margine).toLocaleString('it-IT') + ' · ' + String(o.pct).replace('.', ',') + '%') + '</div>';
       return '<div class="dac-o"><div class="dac-h"><b>' + nome + '</b><span>' + esc(o.canale) + (o.paese ? ' · ' + esc(o.paese) : '') + ' · ' + quando + '</span></div>' + mg
         + o.articoli.map(function (a) { return '<div class="dac-it">' + (a.img ? '<img src="' + esc(a.img) + '" alt="" loading="lazy">' : '<i></i>') + '<div>' + esc(a.titolo) + (a.q > 1 ? ' ×' + a.q : '') + '<small>' + esc(a.sku) + '</small></div></div>'; }).join('')
-        + '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" data-tipo="' + (id === 'dac-duo' ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ' + (id === 'dac-duo' ? 'XMAG READY' : 'ATELIER READY') + ')</button></div></div>';
+        + (id === 'dac-duoko' ? '<div class="dac-empty" style="padding:0">Da gestire: cancellare l’ordine o trovare il pezzo su Shopify.</div></div>' : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" data-tipo="' + (id === 'dac-duo' ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ' + (id === 'dac-duo' ? 'XMAG READY' : 'ATELIER READY') + ')</button></div></div>');
     }).join('');
   };
-  try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); }
-  catch (e) { fill('dac-duo', null, e.message); fill('dac-mm', null, e.message); }
+  try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); fill('dac-duoko', d.duo_ko || []); }
+  catch (e) { fill('dac-duo', null, e.message); fill('dac-mm', null, e.message); fill('dac-duoko', null, e.message); }
 }
 function loAtelierReady(btn) {
   var nome = btn.getAttribute('data-name');
@@ -5674,6 +5702,15 @@ export default async function handler(req, res) {
 
   try {
     // ============ WEBHOOK SHOPIFY (pubblico, verificato con HMAC) ============
+    if (req.method === 'POST' && path === UPD_WEBHOOK_PATH) {
+      let raw = ''; await new Promise((resolve, reject) => { req.on('data', c => raw += c); req.on('end', resolve); req.on('error', reject); });
+      const hmac = req.headers['x-shopify-hmac-sha256'] || '';
+      const atteso = crypto.createHmac('sha256', SHOPIFY_CLIENT_SECRET).update(raw, 'utf8').digest('base64');
+      const ok = hmac && atteso.length === String(hmac).length && crypto.timingSafeEqual(Buffer.from(atteso), Buffer.from(String(hmac)));
+      if (!ok) return res.status(401).json({ ok: false });
+      try { const o = JSON.parse(raw); if (/DUO NOT ORDERED/i.test(o.tags || '')) console.log('[duo-not-ordered]', o.name, await gestisciDuoNotOrdered(o)); } catch (e) { console.log('[orders-updated] errore', e.message); }
+      return res.status(200).json({ ok: true });
+    }
     if (req.method === 'POST' && path === WEBHOOK_PATH) {
       let raw = ''; await new Promise((resolve, reject) => { req.on('data', c => raw += c); req.on('end', resolve); req.on('error', reject); });
       const hmac = req.headers['x-shopify-hmac-sha256'] || '';
@@ -5832,6 +5869,7 @@ export default async function handler(req, res) {
       if (query.get('riass')) { const r = await riassortimentoBorse(45); return res.json({ totali: r.totali, da: r.da, a: r.a, top: r.righe.slice(0, 15).map(x => [x.titolo, x.sku, x.venduti, x.giacenza, x.da_ordinare, x.costo, x.valore]) }); }
       if (query.get('dac')) { const r = await ordiniDaConfermare(); return res.json({ duo: r.duo.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), mm: r.mm.map(o => [o.name, o.canale, o.creato, o.articoli.map(a => a.sku).join('|')]), marg: [...r.duo, ...r.mm].map(o => [o.name, o.incasso, o.margine, o.pct, o.costo_mancante]) }); }
       if (query.get('eventi')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:3, query:$q){ nodes{ name tags createdAt events(first:30){ nodes{ createdAt message appTitle attributeToApp attributeToUser } } } } }', { q: query.get('eventi') }));
+      if (query.get('regupd')) return res.json(await assicuraWebhookOrdiniAggiornati());
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
       if (query.get('discounts')) return res.json(await shopifyGraphQL('{ discountNodes(first:100, query:"status:active"){ nodes{ id discount{ __typename ... on DiscountAutomaticBasic{ title startsAt endsAt combinesWith{ orderDiscounts productDiscounts shippingDiscounts } customerGets{ value{ ... on DiscountPercentage{ percentage } } items{ __typename ... on DiscountCollections{ collections(first:5){ nodes{ handle productsCount{ count } } } } ... on DiscountProducts{ products(first:3){ nodes{ title } } } } } } ... on DiscountCodeBasic{ title startsAt endsAt } } } } }'));
       if (query.get('coll')) { const h = query.get('coll'); let after = null, out = [], info = null; for (let i = 0; i < 20; i++) { const d = await shopifyGraphQL('query($h:String!,$a:String){ collectionByHandle(handle:$h){ title productsCount{ count } products(first:250, after:$a){ pageInfo{ hasNextPage endCursor } nodes{ title vendor handle status totalInventory productType tags variants(first:1){ nodes{ price compareAtPrice sku } } } } } }', { h, a: after }); const c = d.collectionByHandle; if (!c) return res.json({ error: 'no coll' }); info = { title: c.title, count: c.productsCount?.count }; out = out.concat(c.products.nodes.map(n => ({ t: n.title, v: n.vendor, h: n.handle, s: n.status, q: n.totalInventory, ty: n.productType, p: n.variants.nodes[0]?.price, c: n.variants.nodes[0]?.compareAtPrice, sku: n.variants.nodes[0]?.sku, tg: n.tags.filter(x => /DIFETTO|DUOMO|AMM/i.test(x)).join(',') }))); if (!c.products.pageInfo.hasNextPage) break; after = c.products.pageInfo.endCursor; } return res.json({ info, prodotti: out }); }
