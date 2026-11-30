@@ -594,6 +594,64 @@ async function ordiniDaConfermare() {
   return out;
 }
 const MEM_MARG_DAC = new Map();
+// v5.87: DHL Express (MyDHL XML-PI) — etichetta unica giornaliera Duomo (Novara) → TLuxy
+const DHL_ENV = (prod) => ({
+  url: prod ? 'https://xmlpi-ea.dhl.com/XMLShippingServlet' : 'https://xmlpitest-ea.dhl.com/XMLShippingServlet',
+  site: String((prod ? process.env.DHL_XML_SITEID : process.env.DHL_XML_SITEID_TEST) || '').trim(),
+  pass: String((prod ? process.env.DHL_XML_PASSWORD : process.env.DHL_XML_PASSWORD_TEST) || '').trim(),
+  account: String(process.env.DHL_ACCOUNT || '').trim()
+});
+const DHL_MITTENTE = { azienda: 'IL DUOMO SRL', persona: 'IL DUOMO SRL', via: 'Via Cameri 20/c', citta: 'Novara', cap: '28100', tel: '+393928275420' };
+const DHL_DESTINATARIO_DEF = { azienda: 'Middle Investments SRL', persona: 'T.Luxy', via: 'Via Alessandro Manzoni 112', citta: 'Napoli', cap: '80134', tel: '+390817148338' };
+function dhlEsc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function dhlTag(xml, t) { const m = String(xml).match(new RegExp('<' + t + '>([\\s\\S]*?)</' + t + '>')); return m ? m[1] : null; }
+function dhlTags(xml, t) { return [...String(xml).matchAll(new RegExp('<' + t + '>([\\s\\S]*?)</' + t + '>', 'g'))].map(m => m[1]); }
+function dhlHeader(e, ver) {
+  const ora = new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00');
+  const ref = ('TLUXY' + Date.now() + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9]/g, '').slice(0, 30).padEnd(28, '0');
+  return '<Request><ServiceHeader><MessageTime>' + ora + '</MessageTime><MessageReference>' + ref + '</MessageReference><SiteID>' + dhlEsc(e.site) + '</SiteID><Password>' + dhlEsc(e.pass) + '</Password></ServiceHeader><MetaData><SoftwareName>3PV</SoftwareName><SoftwareVersion>' + ver + '</SoftwareVersion></MetaData></Request>';
+}
+async function dhlPost(e, xml) {
+  if (!e.site || !e.pass) throw new Error('Credenziali DHL mancanti');
+  const r = await fetch(e.url, { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: xml });
+  const txt = await r.text();
+  const errori = dhlTags(txt, 'ConditionData').map(s => s.trim()).filter(Boolean);
+  return { http: r.status, txt, errori };
+}
+function dhlDataSpedizione() {
+  const d = new Date(new Date().toLocaleString('en-US', { timeZone: 'Europe/Rome' }));
+  if (d.getDay() === 6) d.setDate(d.getDate() + 2); else if (d.getDay() === 0) d.setDate(d.getDate() + 1);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+// prova credenziali e servizi disponibili (nessuna spedizione creata)
+async function dhlCapability(prod, collo) {
+  const e = DHL_ENV(prod); const d = DHL_DESTINATARIO_DEF; const c = collo || { peso: 3, l: 40, w: 30, h: 20 };
+  const xml = '<?xml version="1.0" encoding="UTF-8"?><p:DCTRequest xmlns:p="http://www.dhl.com" xmlns:p1="http://www.dhl.com/datatypes" xmlns:p2="http://www.dhl.com/DCTRequestdatatypes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com DCT-req.xsd " schemaVersion="2.0"><GetQuote>' + dhlHeader(e, '2.0') +
+    '<From><CountryCode>IT</CountryCode><Postalcode>' + DHL_MITTENTE.cap + '</Postalcode><City>' + DHL_MITTENTE.citta + '</City></From>' +
+    '<BkgDetails><PaymentCountryCode>IT</PaymentCountryCode><Date>' + dhlDataSpedizione() + '</Date><ReadyTime>PT10H00M</ReadyTime><DimensionUnit>CM</DimensionUnit><WeightUnit>KG</WeightUnit><Pieces><Piece><PieceID>1</PieceID><Height>' + c.h + '</Height><Depth>' + c.l + '</Depth><Width>' + c.w + '</Width><Weight>' + Number(c.peso).toFixed(1) + '</Weight></Piece></Pieces>' + (e.account ? '<PaymentAccountNumber>' + dhlEsc(e.account) + '</PaymentAccountNumber>' : '') + '<IsDutiable>N</IsDutiable></BkgDetails>' +
+    '<To><CountryCode>IT</CountryCode><Postalcode>' + d.cap + '</Postalcode><City>' + dhlEsc(d.citta) + '</City></To></GetQuote></p:DCTRequest>';
+  const r = await dhlPost(e, xml);
+  const servizi = [...r.txt.matchAll(/<QtdShp>([\s\S]*?)<\/QtdShp>/g)].map(m => ({ codice: dhlTag(m[1], 'GlobalProductCode'), locale: dhlTag(m[1], 'LocalProductCode'), nome: dhlTag(m[1], 'ProductShortName'), prezzo: dhlTag(m[1], 'ShippingCharge'), valuta: dhlTag(m[1], 'CurrencyCode'), consegna: dhlTag(m[1], 'DeliveryDate') }));
+  return { ambiente: prod ? 'produzione' : 'test', http: r.http, errori: r.errori, servizi, grezzo: servizi.length ? undefined : r.txt.slice(0, 1500) };
+}
+// crea la spedizione (un collo) e restituisce lettera di vettura + etichetta PDF base64
+async function dhlCreaSpedizione({ prod, collo, riferimento, contenuto, prodotto, destinatario, ritiro }) {
+  const e = DHL_ENV(prod); const m = DHL_MITTENTE; const d = destinatario || DHL_DESTINATARIO_DEF; const c = collo || { peso: 3, l: 40, w: 30, h: 20 };
+  const pc = prodotto || 'N'; const data = dhlDataSpedizione();
+  const indirizzo = (x) => '<CompanyName>' + dhlEsc(x.azienda) + '</CompanyName><AddressLine1>' + dhlEsc(x.via) + '</AddressLine1><City>' + dhlEsc(x.citta) + '</City><PostalCode>' + dhlEsc(x.cap) + '</PostalCode><CountryCode>IT</CountryCode><CountryName>Italy</CountryName><Contact><PersonName>' + dhlEsc(x.persona) + '</PersonName><PhoneNumber>' + dhlEsc(x.tel) + '</PhoneNumber></Contact>';
+  const xml = '<?xml version="1.0" encoding="UTF-8"?><req:ShipmentRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com ship-val-global-req.xsd" schemaVersion="10.0">' + dhlHeader(e, '10.0') +
+    '<RegionCode>EU</RegionCode>' + (ritiro ? '<RequestedPickupTime>Y</RequestedPickupTime>' : '') + '<LanguageCode>it</LanguageCode>' +
+    '<Billing><ShipperAccountNumber>' + dhlEsc(e.account) + '</ShipperAccountNumber><ShippingPaymentType>S</ShippingPaymentType></Billing>' +
+    '<Consignee>' + indirizzo(d) + '</Consignee>' +
+    '<Reference><ReferenceID>' + dhlEsc(String(riferimento || 'DUOMO').slice(0, 35)) + '</ReferenceID></Reference>' +
+    '<ShipmentDetails><Pieces><Piece><PieceID>1</PieceID><PackageType>YP</PackageType><Weight>' + Number(c.peso).toFixed(1) + '</Weight><Width>' + c.w + '</Width><Height>' + c.h + '</Height><Depth>' + c.l + '</Depth></Piece></Pieces><WeightUnit>K</WeightUnit><GlobalProductCode>' + pc + '</GlobalProductCode><LocalProductCode>' + pc + '</LocalProductCode><Date>' + data + '</Date><Contents>' + dhlEsc(String(contenuto || 'Accessori moda').slice(0, 90)) + '</Contents><DimensionUnit>C</DimensionUnit><PackageType>YP</PackageType><IsDutiable>N</IsDutiable><CurrencyCode>EUR</CurrencyCode></ShipmentDetails>' +
+    '<Shipper><ShipperID>' + dhlEsc(e.account) + '</ShipperID>' + indirizzo(m) + '</Shipper>' +
+    '<LabelImageFormat>PDF</LabelImageFormat><Label><LabelTemplate>8X4_A4_PDF</LabelTemplate></Label></req:ShipmentRequest>';
+  const r = await dhlPost(e, xml);
+  const awb = dhlTag(r.txt, 'AirwayBillNumber');
+  const pdf = dhlTag(r.txt, 'OutputImage');
+  return { ok: !!awb, ambiente: prod ? 'produzione' : 'test', http: r.http, awb, pdf, errori: r.errori, ritiro: dhlTag(r.txt, 'DispatchConfirmationNumber'), grezzo: awb ? undefined : r.txt.slice(0, 2000) };
+}
 // v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
 const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
 const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
@@ -5912,6 +5970,7 @@ export default async function handler(req, res) {
       if (query.get('varsku')) return res.json(await shopifyGraphQL('query($q:String){ productVariants(first:2, query:$q){ nodes{ sku barcode title metafields(first:20){ nodes{ namespace key value } } product{ title vendor productType metafields(first:30){ nodes{ namespace key value } } } } } }', { q: 'sku:' + JSON.stringify(query.get('varsku')) }));
       if (query.get('accoda')) { if (query.get('reset')) { try { await kvSetEx('duomo_sheet_fatto_' + query.get('accoda'), 1, ''); } catch (_) {} } return res.json(await accodaRigheDuomo(query.get('accoda'), 'prova')); }
       if (query.get('testriga')) { let c = []; try { c = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {} c.push({ id: 'test-' + Date.now(), data: new Date().toLocaleDateString('it-IT', { timeZone: 'Europe/Rome' }), ordine: 'PROVA ERP', mpn: '-', sku: 'PROVA', articolo: 'Riga di prova collegamento ERP (cancellare)', firma: '🤖 ERP prova' }); await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(c)); let wa = 'no webapp'; if (DUOMO_SHEET_WEBAPP) { try { const r = await fetch(DUOMO_SHEET_WEBAPP + '?token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); wa = r.status + ' ' + (await r.text()).slice(0, 80); } catch (e) { wa = 'err ' + e.message; } } return res.json({ ok: true, coda: c.length, webapp: wa }); }
+      if (query.get('dhl')) { const prod = query.get('prod') === '1'; const collo = { peso: Number(query.get('peso') || 3), l: Number(query.get('l') || 40), w: Number(query.get('w') || 30), h: Number(query.get('h') || 20) }; if (query.get('dhl') === 'cap') return res.json(await dhlCapability(prod, collo)); if (query.get('dhl') === 'ship') { if (prod && query.get('conferma') !== 'SI') return res.json({ ok: false, error: 'produzione richiede conferma=SI' }); return res.json(await dhlCreaSpedizione({ prod, collo, riferimento: query.get('rif') || 'PROVA ERP', prodotto: query.get('pc') || 'N' })); } }
       if (query.get('locs')) return res.json(await shopifyGraphQL('{ shop { name billingAddress { address1 address2 city zip province country phone company } } locations(first:10){ nodes{ name isActive address{ address1 address2 city zip province country phone } } } }'));
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
       if (query.get('discounts')) return res.json(await shopifyGraphQL('{ discountNodes(first:100, query:"status:active"){ nodes{ id discount{ __typename ... on DiscountAutomaticBasic{ title startsAt endsAt combinesWith{ orderDiscounts productDiscounts shippingDiscounts } customerGets{ value{ ... on DiscountPercentage{ percentage } } items{ __typename ... on DiscountCollections{ collections(first:5){ nodes{ handle productsCount{ count } } } } ... on DiscountProducts{ products(first:3){ nodes{ title } } } } } } ... on DiscountCodeBasic{ title startsAt endsAt } } } } }'));
