@@ -729,6 +729,43 @@ async function avvisoSpedizioneDuomo() {
   await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Spedizione Duomo da creare', message: st.pezzi.length + ' pezzi da ' + st.ordini.length + ' ordini. Collo proposto: ' + p.nome + ' ' + p.l + '×' + p.w + '×' + p.h + ' cm, ' + p.peso + ' kg. Tocca per controllare e creare l’etichetta.', tags: ['package'], priority: 4, click: ERP_PUBLIC_URL + '/#spedizione-duomo' }) });
   return { pezzi: st.pezzi.length, avviso: true };
 }
+// v5.89: tracking DHL delle spedizioni Duomo → avviso quando DHL scansiona/ritira, è in consegna, consegna o ha un problema
+const DHL_EVENTI_AVVISO = { PU: '🚚 DHL ha ritirato il pacco al Duomo', WC: '🛵 Pacco in consegna oggi', OK: '✅ Pacco consegnato a TLuxy' };
+const DHL_EVENTI_PROBLEMA = new Set(['NH', 'BA', 'CA', 'MS', 'CI', 'SS', 'RT', 'HP', 'DM', 'OH', 'TD', 'CD', 'UD', 'IA']);
+async function dhlTracking(awb, live) {
+  const e = DHL_ENV(true); if (!live) e.url = 'https://xmlpitest-ea.dhl.com/XMLShippingServlet';
+  const ora = new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00');
+  const ref = ('TLUXYTRK' + Date.now() + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9]/g, '').slice(0, 30).padEnd(28, '0');
+  const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0"><Request><ServiceHeader><MessageTime>' + ora + '</MessageTime><MessageReference>' + ref + '</MessageReference><SiteID>' + dhlEsc(e.site) + '</SiteID><Password>' + dhlEsc(e.pass) + '</Password></ServiceHeader></Request><LanguageCode>it</LanguageCode><AWBNumber>' + dhlEsc(awb) + '</AWBNumber><LevelOfDetails>ALL_CHECK_POINTS</LevelOfDetails><PiecesEnabled>S</PiecesEnabled></req:KnownTrackingRequest>';
+  const r = await dhlPost(e, xml);
+  const eventi = [...r.txt.matchAll(/<ShipmentEvent>([\s\S]*?)<\/ShipmentEvent>/g)].map(m => ({ data: dhlTag(m[1], 'Date'), ora: dhlTag(m[1], 'Time'), codice: dhlTag(m[1], 'EventCode'), descr: (dhlTag(m[1], 'Description') || '').trim(), luogo: (dhlTag(m[1], 'ServiceAreaCode') ? (dhlTag(dhlTag(m[1], 'ServiceArea') || '', 'Description') || '') : '').trim() }));
+  return { awb, stato: dhlTag(r.txt, 'ActionStatus'), errori: r.errori, eventi, grezzo: eventi.length ? undefined : r.txt.slice(0, 1200) };
+}
+async function controllaTrackingDuomo(forza) {
+  const kT = 'duomo_dhl_trk_lock';
+  if (!forza) { if (await kvGet(kT)) return { saltato: true }; await kvSetEx(kT, 20 * 60, '1'); }
+  let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {}
+  const limite = Date.now() - 12 * 86400000; const esiti = []; let cambiato = false;
+  for (const s of storico) {
+    if (s.test || s.consegnato || new Date(s.quando).getTime() < limite) continue;
+    try {
+      const t = await dhlTracking(s.awb, DHL_LIVE);
+      const visti = new Set(s.eventi_visti || []);
+      for (const ev of t.eventi) {
+        const chiave = ev.codice + '|' + ev.data + '|' + ev.ora;
+        if (visti.has(chiave)) continue; visti.add(chiave); cambiato = true;
+        s.ultimo = (ev.descr || ev.codice) + ' · ' + (ev.data || '') + ' ' + String(ev.ora || '').slice(0, 5) + (ev.luogo ? ' · ' + ev.luogo : '');
+        if (ev.codice === 'OK') s.consegnato = true;
+        const titolo = DHL_EVENTI_AVVISO[ev.codice] || (DHL_EVENTI_PROBLEMA.has(ev.codice) ? '⚠️ Problema spedizione DHL Duomo' : null);
+        if (titolo && NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: 'Lettera di vettura ' + s.awb + ' · ' + s.pezzi + ' pezzi (' + (s.ordini || []).join(', ') + ')\n' + s.ultimo, tags: ['package'], priority: DHL_EVENTI_PROBLEMA.has(ev.codice) ? 5 : 3, click: 'https://www.dhl.com/it-it/home/tracking/tracking-express.html?submit=1&tracking-id=' + s.awb }) }); } catch (_) {} }
+      }
+      s.eventi_visti = [...visti].slice(-60);
+      esiti.push({ awb: s.awb, eventi: t.eventi.length, ultimo: s.ultimo || null, errori: t.errori });
+    } catch (e) { esiti.push({ awb: s.awb, errore: e.message }); }
+  }
+  if (cambiato) await kvSetBody(DUOMO_DHL_STORICO, JSON.stringify(storico));
+  return { controllate: esiti.length, esiti };
+}
 // v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
 const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
 const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
@@ -3896,7 +3933,7 @@ async function caricaSpedizioneDuomo() {
         + '<div class="sdh-mis"><label>Lungh. cm<input id="sdh-l" type="number" inputmode="numeric" value="' + pr.l + '"></label><label>Largh. cm<input id="sdh-w" type="number" inputmode="numeric" value="' + pr.w + '"></label><label>Alt. cm<input id="sdh-h" type="number" inputmode="numeric" value="' + pr.h + '"></label><label>Peso kg<input id="sdh-p" type="number" inputmode="decimal" step="0.5" value="' + pr.peso + '"></label></div>'
         + '<button type="button" class="sdh-go" id="sdh-go" onclick="sdhCrea()">Crea etichetta DHL' + (d.live ? '' : ' (test)') + '</button><div id="sdh-res"></div></div>';
     }
-    if (d.storico && d.storico.length) h += '<div class="sdh-sec"><div class="dac-l">Ultime etichette</div>' + d.storico.map(function (r) { var q = new Date(r.quando); return '<div class="sdh-st"><a href="' + sdhEsc(r.link) + '" target="_blank" rel="noopener">' + sdhEsc(r.awb) + '</a>' + (r.test ? '<span class="sdh-test">TEST</span>' : '') + '<span>' + q.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + q.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) + ' · ' + r.pezzi + ' pz</span></div>'; }).join('') + '</div>';
+    if (d.storico && d.storico.length) h += '<div class="sdh-sec"><div class="dac-l">Ultime etichette</div>' + d.storico.map(function (r) { var q = new Date(r.quando); return '<div class="sdh-st"><a href="' + sdhEsc(r.link) + '" target="_blank" rel="noopener">' + sdhEsc(r.awb) + '</a>' + (r.test ? '<span class="sdh-test">TEST</span>' : '') + '<span>' + q.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + ' ' + q.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) + ' · ' + r.pezzi + ' pz' + (r.ultimo ? ' · ' + sdhEsc(r.ultimo) : '') + '</span></div>'; }).join('') + '</div>';
     body.innerHTML = h;
   } catch (e) { n.textContent = '!'; body.innerHTML = '<div class="dac-empty">Errore: ' + sdhEsc(e.message) + '</div>'; }
 }
@@ -5925,7 +5962,7 @@ export default async function handler(req, res) {
       if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).json({ ok: false });
       let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
       let track = []; try { track = JSON.parse((await kvGet(DUOMO_TRACK_QUEUE)) || '[]'); } catch (_) {}
-      if (req.method === 'GET') return res.json({ ok: true, righe: coda, tracking: track });
+      if (req.method === 'GET') { try { await controllaTrackingDuomo(false); } catch (e) { console.log('[dhl trk]', e.message); } return res.json({ ok: true, righe: coda, tracking: track }); }
       const b = await readJsonBody(req); const ids = new Set((b.ids || []).map(String)); const tids = new Set((b.track_ids || []).map(String));
       const resto = coda.filter(r => !ids.has(String(r.id)));
       await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(resto));
@@ -6100,7 +6137,7 @@ export default async function handler(req, res) {
     }
     if (req.method === 'GET' && path === '/api/cron/duomo-dhl') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
-      try { return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()) }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+      try { const trk = await controllaTrackingDuomo(true).catch(e => ({ errore: e.message })); return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()), trk }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
     }
     if (req.method === 'GET' && path === '/api/atelier-diag') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
@@ -6117,6 +6154,8 @@ export default async function handler(req, res) {
       if (query.get('testriga')) { let c = []; try { c = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {} c.push({ id: 'test-' + Date.now(), data: new Date().toLocaleDateString('it-IT', { timeZone: 'Europe/Rome' }), ordine: 'PROVA ERP', mpn: '-', sku: 'PROVA', articolo: 'Riga di prova collegamento ERP (cancellare)', firma: '🤖 ERP prova' }); await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(c)); let wa = 'no webapp'; if (DUOMO_SHEET_WEBAPP) { try { const r = await fetch(DUOMO_SHEET_WEBAPP + '?token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); wa = r.status + ' ' + (await r.text()).slice(0, 80); } catch (e) { wa = 'err ' + e.message; } } return res.json({ ok: true, coda: c.length, webapp: wa }); }
       if (query.get('dhl')) { const prod = query.get('prod') === '1'; const collo = { peso: Number(query.get('peso') || 3), l: Number(query.get('l') || 40), w: Number(query.get('w') || 30), h: Number(query.get('h') || 20) }; if (query.get('dhl') === 'info') { const f = (v) => { v = String(v || ''); return { len: v.length, spazi: v !== v.trim(), virgolette: /^["']|["']$/.test(v.trim()), tipo: /^\d+$/.test(v.trim()) ? 'numeri' : (/^[A-Za-z0-9]+$/.test(v.trim()) ? 'alfanum' : 'altro'), spazio_interno: /\s/.test(v.trim()), due_punti: v.includes(':'), a_capo: /[\r\n]/.test(v), cifre: (v.match(/\d/g) || []).length, lettere: (v.match(/[A-Za-z]/g) || []).length, simboli: (v.match(/[^A-Za-z0-9\s]/g) || []).join('').replace(/(.)(?=.*\1)/g, '') }; }; const e = process.env; const rest = async (pr) => { const u = String((pr ? e.DHL_XML_SITEID : e.DHL_XML_SITEID_TEST) || '').trim(), pw = String((pr ? e.DHL_XML_PASSWORD : e.DHL_XML_PASSWORD_TEST) || '').trim(); const base = pr ? 'https://express.api.dhl.com/mydhlapi' : 'https://express.api.dhl.com/mydhlapi/test'; try { const r = await fetch(base + '/address-validate?type=delivery&countryCode=IT&postalCode=80134&cityName=Napoli', { headers: { Authorization: 'Basic ' + Buffer.from(u + ':' + pw).toString('base64') } }); return r.status + ' ' + (await r.text()).slice(0, 200); } catch (x) { return 'err ' + x.message; } }; return res.json({ site_test: f(e.DHL_XML_SITEID_TEST), pass_test: f(e.DHL_XML_PASSWORD_TEST), site: f(e.DHL_XML_SITEID), pass: f(e.DHL_XML_PASSWORD), account: f(e.DHL_ACCOUNT), rest_test: await rest(false), rest_prod: await rest(true) }); }
       if (query.get('dhl') === 'cap') { DHL_INCROCIO = query.get('x') === '1'; try { return res.json(await dhlCapability(prod, collo)); } finally { DHL_INCROCIO = false; } } if (query.get('dhl') === 'ship') { if ((query.get('x') === '1' ? !prod : prod) && query.get('conferma') !== 'SI') return res.json({ ok: false, error: 'produzione richiede conferma=SI' }); DHL_INCROCIO = query.get('x') === '1'; try { const r = await dhlCreaSpedizione({ prod, collo, riferimento: query.get('rif') || 'PROVA ERP', prodotto: query.get('pc') || 'N' }); return res.json(r); } finally { DHL_INCROCIO = false; } } }
+      if (query.get('trk')) return res.json(await dhlTracking(query.get('trk'), query.get('live') === '1'));
+      if (query.get('trkall')) return res.json(await controllaTrackingDuomo(true));
       if (query.get('sped')) { const st = await pezziDuomoDaSpedire(); return res.json({ proposta: st.proposta, ordini: st.ordini, pezzi: st.pezzi.map(p => [p.ordine, p.sku, p.articolo, p.tipo, p.scarpa]) }); }
       if (query.get('locs')) return res.json(await shopifyGraphQL('{ shop { name billingAddress { address1 address2 city zip province country phone company } } locations(first:10){ nodes{ name isActive address{ address1 address2 city zip province country phone } } } }'));
       if (query.get('colls')) return res.json(await shopifyGraphQL('query($q:String){ collections(first:50, query:$q){ nodes{ title handle productsCount{ count } } } }', { q: query.get('colls') }));
@@ -6784,7 +6823,7 @@ export default async function handler(req, res) {
     }
 
     if (req.method === 'GET' && path === '/api/duomo-dhl') {
-      try { const st = await pezziDuomoDaSpedire(); let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {} return res.json({ success: true, live: DHL_LIVE, ...st, storico: storico.slice(0, 8) }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+      try { try { await controllaTrackingDuomo(false); } catch (e) { console.log('[dhl trk]', e.message); } const st = await pezziDuomoDaSpedire(); let storico = []; try { storico = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); } catch (_) {} return res.json({ success: true, live: DHL_LIVE, ...st, storico: storico.slice(0, 8) }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
     }
     if (req.method === 'POST' && path === '/api/duomo-dhl/crea') {
       try { const b = await readJsonBody(req); const u = getAuthenticatedUser(req); const r = await creaSpedizioneDuomo({ collo: { l: b.l, w: b.w, h: b.h, peso: b.peso, nome: b.nome }, origine: 'ERP ' + (u?.email || u?.user || '') }); return res.json({ success: !!r.ok, ...r }); } catch (error) { return res.status(500).json({ success: false, error: error.message }); }
