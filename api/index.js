@@ -509,6 +509,7 @@ async function atelierReady(nome, oidIn, dry, tipo) {
   const r = await shopifyGraphQL('mutation($id:ID!,$t:[String!]!){ tagsAdd(id:$id, tags:$t){ userErrors { message } } }', { id: o.id, t: [TAG] });
   const err = r?.errors?.[0]?.message || r?.tagsAdd?.userErrors?.[0]?.message;
   if (err) return ({ success: false, error: /access|scope|denied/i.test(err) ? 'Manca il permesso write_orders sull\'app ERP' : err });
+  if (tp === 'duo') { try { await accodaRigheDuomo(o.id, 'tag da ERP'); } catch (e) { console.log('[duomo-sheet]', e.message); } }
   return ({ success: true });
 }
 // v5.80: riassortimento borse — venduti ultimi 45 gg (netto resi, tutti i canali, no DUO/MM) e ordine consigliato per i 45 gg successivi
@@ -593,6 +594,29 @@ async function ordiniDaConfermare() {
   return out;
 }
 const MEM_MARG_DAC = new Map();
+// v5.85: righe ordini Duomo per il foglio "DUOMO Orders" (Google Sheet) — coda in KV letta da uno script Apps Script nel foglio
+const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
+const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
+async function accodaRigheDuomo(orderGid, origine) {
+  const oid = String(orderGid).split('/').pop();
+  const kDone = 'duomo_sheet_fatto_' + oid;
+  try { if (await kvGet(kDone)) return { gia: true }; } catch (_) {}
+  const d = await shopifyGraphQL('query($id:ID!){ order(id:$id){ id name createdAt tags lineItems(first:50){ edges{ node{ sku quantity currentQuantity product{ title metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { id: 'gid://shopify/Order/' + oid });
+  const o = d.order; if (!o) return { errore: 'ordine non trovato' };
+  const dt = new Date(o.createdAt); const data = dt.toLocaleDateString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', year: 'numeric' });
+  const ora = new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const righe = [];
+  (o.lineItems.edges || []).map(e => e.node).filter(li => isDuoSku(li.sku) && (li.currentQuantity ?? li.quantity) > 0).forEach(li => {
+    const q = li.currentQuantity ?? li.quantity;
+    for (let i = 0; i < q; i++) righe.push({ data, ordine: o.name, mpn: li.product?.metafield?.value || '', sku: li.sku, articolo: li.product?.title || '', firma: '🤖 ERP ' + ora + (origine ? ' · ' + origine : '') });
+  });
+  if (!righe.length) return { vuoto: true };
+  let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
+  coda = coda.filter(r => r.ordine !== o.name).concat(righe.map((r, i) => ({ id: oid + '-' + i, ...r })));
+  await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(coda));
+  try { await kvSetEx(kDone, 180 * 86400, '1'); } catch (_) {}
+  return { accodate: righe.length };
+}
 function fornitoreSku(sku) { return isMMSku(sku) ? 'MANTOVA MODA' : (isDuoSku(sku) ? 'DUOMO' : ''); }
 
 // ============ CURRENCY HELPERS ============
@@ -5702,13 +5726,25 @@ export default async function handler(req, res) {
 
   try {
     // ============ WEBHOOK SHOPIFY (pubblico, verificato con HMAC) ============
+    // v5.85: coda righe per il foglio DUOMO Orders (letta da Apps Script con token dedicato)
+    if (path === '/api/duomo-sheet/coda' || path === '/api/duomo-sheet/conferma') {
+      const tok = String(req.headers['x-token'] || query.get('token') || '');
+      if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).json({ ok: false });
+      let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
+      if (req.method === 'GET') return res.json({ ok: true, righe: coda });
+      const b = await readJsonBody(req); const ids = new Set((b.ids || []).map(String));
+      const resto = coda.filter(r => !ids.has(String(r.id)));
+      await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(resto));
+      return res.json({ ok: true, rimaste: resto.length });
+    }
     if (req.method === 'POST' && path === UPD_WEBHOOK_PATH) {
       let raw = ''; await new Promise((resolve, reject) => { req.on('data', c => raw += c); req.on('end', resolve); req.on('error', reject); });
       const hmac = req.headers['x-shopify-hmac-sha256'] || '';
       const atteso = crypto.createHmac('sha256', SHOPIFY_CLIENT_SECRET).update(raw, 'utf8').digest('base64');
       const ok = hmac && atteso.length === String(hmac).length && crypto.timingSafeEqual(Buffer.from(atteso), Buffer.from(String(hmac)));
       if (!ok) return res.status(401).json({ ok: false });
-      try { const o = JSON.parse(raw); if (/DUO NOT ORDERED/i.test(o.tags || '')) console.log('[duo-not-ordered]', o.name, await gestisciDuoNotOrdered(o)); } catch (e) { console.log('[orders-updated] errore', e.message); }
+      try { const o = JSON.parse(raw); if (/DUO NOT ORDERED/i.test(o.tags || '')) console.log('[duo-not-ordered]', o.name, await gestisciDuoNotOrdered(o));
+        if (/(^|,\s*)XMAG READY(\s*,|$)/i.test(o.tags || '') && !o.cancelled_at && new Date(o.created_at) >= new Date('2026-11-29T00:00:00Z') && (o.line_items || []).some(li => isDuoSku(li.sku))) console.log('[duomo-sheet]', o.name, JSON.stringify(await accodaRigheDuomo(o.id, 'tag su Shopify'))); } catch (e) { console.log('[orders-updated] errore', e.message); }
       return res.status(200).json({ ok: true });
     }
     if (req.method === 'POST' && path === WEBHOOK_PATH) {
