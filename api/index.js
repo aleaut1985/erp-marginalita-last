@@ -482,7 +482,7 @@ function isDuoSku(sku) {
 function isMMSku(sku) {
   return !!(sku && typeof sku === 'string' && /^AMM-/i.test(sku.trim()));
 }
-async function atelierReady(nome, oidIn, dry) {
+async function atelierReady(nome, oidIn, dry, tipo) {
   const b = { oid: oidIn }; const dbg = [];
   const oid = String(b.oid || '').replace(/[^0-9]/g, '');
   const CAMPI = 'id name tags lineItems(first:50){ edges { node { sku } } }';
@@ -499,11 +499,14 @@ async function atelierReady(nome, oidIn, dry) {
     }
   }
   if (!o) return ({ success: false, error: 'Ordine ' + nome + ' non trovato', dbg });
-  const mm = (o.lineItems?.edges || []).some(e => isMMSku(e.node.sku) || isDuoSku(e.node.sku));
-  if (!mm) return ({ success: false, error: 'Nessun articolo Mantova Moda o Duomo in questo ordine' });
-  if ((o.tags || []).some(t => String(t).toUpperCase() === 'ATELIER READY')) return ({ success: true, gia: true });
+  const skus = (o.lineItems?.edges || []).map(e => e.node.sku);
+  const haMM = skus.some(isMMSku), haDuo = skus.some(isDuoSku);
+  const tp = tipo === 'duo' ? 'duo' : (tipo === 'mm' ? 'mm' : (haMM ? 'mm' : 'duo'));
+  if (tp === 'mm' ? !haMM : !haDuo) return ({ success: false, error: tp === 'mm' ? 'Nessun articolo Mantova Moda in questo ordine' : 'Nessun articolo Duomo in questo ordine' });
+  const TAG = tp === 'mm' ? 'ATELIER READY' : 'XMAG READY';
+  if ((o.tags || []).some(t => String(t).toUpperCase() === TAG)) return ({ success: true, gia: true, tag: TAG });
   if (dry) return ({ success: true, dry: true, ordine: o.name, tags: o.tags, skus: (o.lineItems?.edges || []).map(e => e.node.sku) });
-  const r = await shopifyGraphQL('mutation($id:ID!,$t:[String!]!){ tagsAdd(id:$id, tags:$t){ userErrors { message } } }', { id: o.id, t: ['ATELIER READY'] });
+  const r = await shopifyGraphQL('mutation($id:ID!,$t:[String!]!){ tagsAdd(id:$id, tags:$t){ userErrors { message } } }', { id: o.id, t: [TAG] });
   const err = r?.errors?.[0]?.message || r?.tagsAdd?.userErrors?.[0]?.message;
   if (err) return ({ success: false, error: /access|scope|denied/i.test(err) ? 'Manca il permesso write_orders sull\'app ERP' : err });
   return ({ success: true });
@@ -553,21 +556,22 @@ async function riassortimentoBorse(giorni = 45) {
 // v5.81: ordini DUO / MM da spedire senza tag ATELIER READY (ultimi 60 giorni, non evasi, non annullati)
 async function ordiniDaConfermare() {
   const da = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
-  const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled -tag:'ATELIER READY'`;
+  const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled`;
   const out = { duo: [], mm: [] }; let after = null;
   for (let i = 0; i < 10; i++) {
     const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } email shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
     const c = d.orders;
     for (const e of (c.edges || [])) {
       const o = e.node;
-      if (o.cancelledAt || (o.tags || []).some(t => String(t).toUpperCase() === 'ATELIER READY')) continue;
+      if (o.cancelledAt) continue;
+      const TG = (o.tags || []).map(t => String(t).toUpperCase()); const okMM = TG.includes('ATELIER READY'), okDuo = TG.includes('XMAG READY');
       if (/REFUNDED|VOIDED/.test(o.displayFinancialStatus || '')) continue;
       const items = (o.lineItems.edges || []).map(x => x.node).filter(li => (li.currentQuantity ?? li.quantity) > 0);
       const duo = items.filter(li => isDuoSku(li.sku)), mm = items.filter(li => isMMSku(li.sku));
       const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: (() => { try { return riconosciMarketplace({ source_name: o.sourceName || '', tags: (o.tags || []).join(', '), email: o.email || "", name: o.name, created_at: o.createdAt, line_items: [], discount_codes: [] }).config.nome; } catch (_) { return o.sourceName || ''; } })(), tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
       const mapIt = arr => arr.map(li => ({ titolo: li.title, sku: li.sku, q: li.currentQuantity ?? li.quantity, img: li.image ? li.image.url + (li.image.url.includes('?') ? '&' : '?') + 'width=120' : null }));
-      if (duo.length) out.duo.push({ ...base, articoli: mapIt(duo) });
-      if (mm.length) out.mm.push({ ...base, articoli: mapIt(mm) });
+      if (duo.length && !okDuo) out.duo.push({ ...base, articoli: mapIt(duo) });
+      if (mm.length && !okMM) out.mm.push({ ...base, articoli: mapIt(mm) });
     }
     if (!c.pageInfo.hasNextPage) break; after = c.pageInfo.endCursor;
   }
@@ -3324,7 +3328,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="oggi-kpi dark"><div class="ch-lab">Incassato</div><div class="oggi-val" id="lordo">—</div><div class="oggi-sub" id="ordini-count">— ordini</div></div>
         <div class="oggi-kpi pos" id="kpi-netto-box"><div class="ch-lab">Margine netto</div><div class="oggi-val" id="netto">—</div><div class="oggi-sub" id="margine-sub">—</div></div>
       </div>
-      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
+      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="traffic" id="traffic-box" hidden></div>
       <div class="oggi-ieri" id="perf-ieri"></div>
       <details class="kpi-more"><summary><span>IVA e costi</span><span class="kpi-more-val" id="kpi-more-val" style="color:var(--gray-700)"></span></summary>
@@ -3685,7 +3689,7 @@ async function caricaDaConfermare() {
       var mg = o.margine == null ? '' : '<div class="dac-m ' + (o.costo_mancante ? 'na' : (o.pct >= 15 ? 'ok' : (o.pct >= 8 ? 'mid' : 'low'))) + '">€' + Number(o.incasso || 0).toLocaleString('it-IT') + ' · margine ' + (o.costo_mancante ? 'n.d. (costo mancante)' : (o.margine < 0 ? '−' : '+') + '€' + Math.abs(o.margine).toLocaleString('it-IT') + ' · ' + String(o.pct).replace('.', ',') + '%') + '</div>';
       return '<div class="dac-o"><div class="dac-h"><b>' + nome + '</b><span>' + esc(o.canale) + (o.paese ? ' · ' + esc(o.paese) : '') + ' · ' + quando + '</span></div>' + mg
         + o.articoli.map(function (a) { return '<div class="dac-it">' + (a.img ? '<img src="' + esc(a.img) + '" alt="" loading="lazy">' : '<i></i>') + '<div>' + esc(a.titolo) + (a.q > 1 ? ' ×' + a.q : '') + '<small>' + esc(a.sku) + '</small></div></div>'; }).join('')
-        + '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ATELIER READY)</button></div></div>';
+        + '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" data-tipo="' + (id === 'dac-duo' ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ' + (id === 'dac-duo' ? 'XMAG READY' : 'ATELIER READY') + ')</button></div></div>';
     }).join('');
   };
   try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); }
@@ -3693,12 +3697,13 @@ async function caricaDaConfermare() {
 }
 function loAtelierReady(btn) {
   var nome = btn.getAttribute('data-name');
-  if (!confirm('Aggiungo il tag ATELIER READY all’ordine ' + nome + '? Atelier lo prenderà in carico.')) return;
+  var isDuo = btn.getAttribute('data-tipo') === 'duo', TAGN = isDuo ? 'XMAG READY' : 'ATELIER READY', DEST = isDuo ? 'il Duomo' : 'Atelier';
+  if (!confirm('Aggiungo il tag ' + TAGN + ' all’ordine ' + nome + '? ' + (isDuo ? 'Il Duomo' : 'Atelier') + ' lo prenderà in carico.')) return;
   btn.disabled = true; btn.textContent = 'Invio…';
-  fetch('/api/ordine-atelier-ready', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nome, oid: btn.getAttribute('data-oid') || '' }) })
+  fetch('/api/ordine-atelier-ready', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: nome, oid: btn.getAttribute('data-oid') || '', tipo: btn.getAttribute('data-tipo') || '' }) })
     .then(function (r) { return r.json(); })
     .then(function (d) {
-      if (d.success) { btn.parentNode.className = 'lo-atl lo-atl-ok'; btn.parentNode.textContent = d.gia ? '✓ Era già inviato ad Atelier' : '✓ Inviato ad Atelier'; }
+      if (d.success) { btn.parentNode.className = 'lo-atl lo-atl-ok'; btn.parentNode.textContent = (d.gia ? '✓ Era già inviato a ' : '✓ Inviato a ') + DEST; }
       else { btn.disabled = false; btn.textContent = 'Riprova'; alert(d.error || 'Errore'); }
     })
     .catch(function () { btn.disabled = false; btn.textContent = 'Riprova'; });
@@ -6118,7 +6123,7 @@ export default async function handler(req, res) {
       const nome = String(b.name || '').trim().slice(0, 80);
       if (!nome) return res.json({ success: false, error: 'Ordine mancante' });
       let out;
-      try { out = await atelierReady(nome, b.oid, false); } catch (e) { out = { success: false, error: e.message }; }
+      try { out = await atelierReady(nome, b.oid, false, b.tipo); } catch (e) { out = { success: false, error: e.message }; }
       console.log('[atelier-ready]', nome, b.oid || '-', JSON.stringify(out).slice(0, 400));
       return res.json(out);
     }
