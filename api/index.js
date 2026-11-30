@@ -3322,6 +3322,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .dac-it { display: flex; gap: 8px; align-items: center; font-size: 0.76rem; } .dac-it img, .dac-it i { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; background: var(--gray-100); flex: none; display: block; } .dac-it div { min-width: 0; } .dac-it small { display: block; color: var(--gray-500); font-size: 0.68rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dac-m { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; } .dac-m.ok { color: var(--green-dark); } .dac-m.mid { color: #8B6914; } .dac-m.low { color: #B42318; } .dac-m.na { color: var(--gray-500); font-weight: 500; }
   .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
+  .tab-badge { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 4px; border-radius: 999px; background: #B42318; color: #fff; font-size: 0.66rem; font-weight: 600; line-height: 18px; text-align: center; vertical-align: 1px; } .tab-badge[hidden] { display: none; }
   .sdh { border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; margin: 0 0 16px; overflow: hidden; }
   .sdh-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; } .sdh-top b { font-size: 0.86rem; font-weight: 600; } .sdh-top small { display: block; font-size: 0.68rem; color: var(--gray-500); }
   .sdh-n { font-size: 1.2rem; font-weight: 600; min-width: 34px; text-align: center; padding: 2px 10px; border-radius: 999px; background: var(--gray-100); } .sdh-n.on { background: #FFF4E5; color: #8B4A00; }
@@ -3542,6 +3543,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <div class="tabs-wrap">
     <div class="tabs">
       <button class="tab active" data-tab="analytics">Analytics</button>
+      <button class="tab" data-tab="mkp">MKP <span class="tab-badge" id="mkp-badge" hidden></span></button>
       <button class="tab" data-tab="bestsellers">Best Seller</button>
       <button class="tab" data-tab="ricerche">Ricerche</button>
       <button class="tab" data-tab="compare">Confronto MP</button>
@@ -3570,8 +3572,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="oggi-kpi dark"><div class="ch-lab">Incassato</div><div class="oggi-val" id="lordo">—</div><div class="oggi-sub" id="ordini-count">— ordini</div></div>
         <div class="oggi-kpi pos" id="kpi-netto-box"><div class="ch-lab">Margine netto</div><div class="oggi-val" id="netto">—</div><div class="oggi-sub" id="margine-sub">—</div></div>
       </div>
-      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
-      <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
       <div class="traffic" id="traffic-box" hidden></div>
       <div class="oggi-ieri" id="perf-ieri"></div>
       <details class="kpi-more"><summary><span>IVA e costi</span><span class="kpi-more-val" id="kpi-more-val" style="color:var(--gray-700)"></span></summary>
@@ -3605,6 +3605,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <div id="alerts-banner" class="alerts-banner"></div>
     <div id="duo-vendite" class="alerts-banner"></div>
     <div id="duo-alerts" class="alerts-banner"></div>
+  </div>
+  <div id="mkp-tab" class="tab-content">
+    <div class="section">
+      <div class="section-header"><div><div class="section-title">MKP · Ordini e spedizioni</div><div class="section-subtitle">Duomo, Mantova Moda e spedizione DHL Duomo → TLuxy</div></div></div>
+      <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
+      <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
+    </div>
   </div>
   <div id="bestsellers-tab" class="tab-content">
     <div class="section">
@@ -3917,6 +3924,8 @@ function loAtelierBtn(o) {
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato ad Atelier</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" onclick="loAtelierReady(this)">Invia ad Atelier (tag ATELIER READY)</button></div>';
 }
+var MKP_N = { dac: 0, sdh: 0 };
+function aggiornaBadgeMkp() { var b = document.getElementById('mkp-badge'); if (!b) return; var n = MKP_N.dac + MKP_N.sdh; b.textContent = n; b.hidden = !n; }
 // v5.88: spedizione Duomo → TLuxy (etichetta DHL unica)
 var SDH = { d: null, collo: null };
 var SDH_PRESET = [{ nome: 'Scatola scarpe', l: 36, w: 25, h: 16 }, { nome: 'Box standard', l: 40, w: 40, h: 30 }, { nome: 'Box grande', l: 60, w: 40, h: 40 }];
@@ -3924,7 +3933,7 @@ function sdhEsc(t) { return String(t == null ? '' : t).replace(/[&<>"']/g, funct
 async function caricaSpedizioneDuomo() {
   var body = document.getElementById('sdh-body'), n = document.getElementById('sdh-n'); if (!body) return;
   try {
-    var d = await fetchNoCache('/api/duomo-dhl'); if (!d.success) throw new Error(d.error || 'errore'); SDH.d = d;
+    var d = await fetchNoCache('/api/duomo-dhl'); if (!d.success) throw new Error(d.error || 'errore'); SDH.d = d; MKP_N.sdh = d.pezzi.length ? 1 : 0; aggiornaBadgeMkp();
     n.textContent = d.pezzi.length; n.className = 'sdh-n' + (d.pezzi.length ? ' on' : '');
     document.getElementById('sdh-sub').innerHTML = 'Un collo DHL con tutti i pezzi confermati (XMAG READY)' + (d.live ? '' : '<span class="sdh-test">MODALITÀ TEST</span>');
     var h = '';
@@ -3977,7 +3986,7 @@ async function caricaDaConfermare() {
         + (id === 'dac-duoko' ? '<div class="dac-empty" style="padding:0">Da gestire: cancellare l’ordine o trovare il pezzo su Shopify.</div></div>' : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + nome + '" data-oid="' + oid + '" data-tipo="' + (id === 'dac-duo' ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Conferma spedizione (tag ' + (id === 'dac-duo' ? 'XMAG READY' : 'ATELIER READY') + ')</button></div></div>');
     }).join('');
   };
-  try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); fill('dac-duoko', d.duo_ko || []); }
+  try { var d = await fetchNoCache('/api/da-confermare'); if (!d.success) throw new Error(d.error || 'errore'); fill('dac-duo', d.duo); fill('dac-mm', d.mm); fill('dac-duoko', d.duo_ko || []); MKP_N.dac = d.duo.length + d.mm.length + (d.duo_ko || []).length; aggiornaBadgeMkp(); }
   catch (e) { fill('dac-duo', null, e.message); fill('dac-mm', null, e.message); fill('dac-duoko', null, e.message); }
 }
 function loAtelierReady(btn) {
@@ -5562,7 +5571,7 @@ function initRangePickers() {
 }
 document.addEventListener('DOMContentLoaded', () => {
   try { caricaDaConfermare(); setInterval(caricaDaConfermare, 5 * 60 * 1000); } catch (e) {}
-  try { caricaSpedizioneDuomo(); setInterval(caricaSpedizioneDuomo, 5 * 60 * 1000); if (location.hash === '#spedizione-duomo') setTimeout(function () { var el = document.getElementById('spedizione-duomo'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 800); } catch (e) {}
+  try { caricaSpedizioneDuomo(); setInterval(caricaSpedizioneDuomo, 5 * 60 * 1000); if (location.hash === '#spedizione-duomo' || location.hash === '#mkp') setTimeout(function () { showTab('mkp'); var el = document.getElementById(location.hash === '#mkp' ? 'mkp-tab' : 'spedizione-duomo'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 800); } catch (e) {}
   loadMarketplaces();
   // v5.46: i campi data partono da oggi (data locale, non UTC), così il calendario si apre sul mese corrente
   const today = new Date();
