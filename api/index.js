@@ -560,7 +560,7 @@ async function ordiniDaConfermare() {
   const q = `created_at:>=${da} fulfillment_status:unfulfilled -status:cancelled`;
   const out = { duo: [], mm: [], duo_ko: [] }; let after = null;
   for (let i = 0; i < 10; i++) {
-    const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } email shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
+    const d = await shopifyGraphQL('query($q:String!,$a:String){ orders(first:100, after:$a, query:$q, sortKey:CREATED_AT, reverse:true){ pageInfo{ hasNextPage endCursor } edges{ node{ id name number createdAt cancelledAt sourceName tags displayFulfillmentStatus displayFinancialStatus totalPriceSet{ shopMoney{ amount currencyCode } } email shippingAddress{ countryCodeV2 } lineItems(first:30){ edges{ node{ title sku quantity currentQuantity image{ url } } } } } } } }', { q, a: after });
     const c = d.orders;
     for (const e of (c.edges || [])) {
       const o = e.node;
@@ -569,7 +569,7 @@ async function ordiniDaConfermare() {
       if (/REFUNDED|VOIDED/.test(o.displayFinancialStatus || '')) continue;
       const items = (o.lineItems.edges || []).map(x => x.node).filter(li => (li.currentQuantity ?? li.quantity) > 0);
       const duo = items.filter(li => isDuoSku(li.sku)), mm = items.filter(li => isMMSku(li.sku));
-      const base = { name: o.name, oid: o.id.split('/').pop(), creato: o.createdAt, canale: (() => { try { return riconosciMarketplace({ source_name: o.sourceName || '', tags: (o.tags || []).join(', '), email: o.email || "", name: o.name, created_at: o.createdAt, line_items: [], discount_codes: [] }).config.nome; } catch (_) { return o.sourceName || ''; } })(), tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
+      const base = { name: numTLuxy(o.name, o.number), oid: o.id.split('/').pop(), creato: o.createdAt, canale: (() => { try { return riconosciMarketplace({ source_name: o.sourceName || '', tags: (o.tags || []).join(', '), email: o.email || "", name: o.name, created_at: o.createdAt, line_items: [], discount_codes: [] }).config.nome; } catch (_) { return o.sourceName || ''; } })(), tags: (o.tags || []).join(', '), paese: o.shippingAddress?.countryCodeV2 || '', totale: parseFloat(o.totalPriceSet?.shopMoney?.amount || 0), valuta: o.totalPriceSet?.shopMoney?.currencyCode || 'EUR', stato: o.displayFulfillmentStatus };
       const mapIt = arr => arr.map(li => ({ titolo: li.title, sku: li.sku, q: li.currentQuantity ?? li.quantity, img: li.image ? li.image.url + (li.image.url.includes('?') ? '&' : '?') + 'width=120' : null }));
       const koDuo = TG.includes('DUO NOT ORDERED');
       if (duo.length && koDuo) out.duo_ko.push({ ...base, articoli: mapIt(duo) });
@@ -677,7 +677,7 @@ function propostaColloDuomo(pezzi) {
   return { ...c, peso, pezzi: n, scarpe };
 }
 async function pezziDuomoDaSpedire() {
-  const d = await shopifyGraphQL('query($q:String){ orders(first:100, query:$q, sortKey:CREATED_AT){ nodes{ id name createdAt cancelledAt displayFulfillmentStatus tags lineItems(first:50){ nodes{ sku quantity currentQuantity title image{ url } product{ title productType tags metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { q: "tag:'XMAG READY' created_at:>=2026-11-29" });
+  const d = await shopifyGraphQL('query($q:String){ orders(first:100, query:$q, sortKey:CREATED_AT){ nodes{ id name number createdAt cancelledAt displayFulfillmentStatus tags lineItems(first:50){ nodes{ sku quantity currentQuantity title image{ url } product{ title productType tags metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { q: "tag:'XMAG READY' created_at:>=2026-11-29" });
   const ordini = (d?.orders?.nodes || []).filter(o => !o.cancelledAt && o.displayFulfillmentStatus !== 'FULFILLED' && !(o.tags || []).some(t => /^DUO NOT ORDERED$/i.test(String(t).trim())));
   const spediti = await Promise.all(ordini.map(o => kvGet('duomo_dhl_spedito_' + String(o.id).split('/').pop()).catch(() => null)));
   const pezzi = [], inclusi = [];
@@ -687,9 +687,9 @@ async function pezziDuomoDaSpedire() {
     (o.lineItems?.nodes || []).filter(li => isDuoSku(li.sku) && (li.currentQuantity ?? li.quantity) > 0).forEach(li => {
       const q = li.currentQuantity ?? li.quantity;
       const testo = [li.product?.productType, (li.product?.tags || []).join(' '), li.product?.title || li.title].join(' ');
-      for (let i = 0; i < q; i++) { pezzi.push({ oid, ordine: o.name, sku: li.sku, mpn: li.product?.metafield?.value || '', articolo: li.product?.title || li.title, img: li.image?.url || '', tipo: li.product?.productType || '', scarpa: RX_SCARPA.test(testo) }); quanti++; }
+      for (let i = 0; i < q; i++) { pezzi.push({ oid, ordine: numTLuxy(o.name, o.number), sku: li.sku, mpn: li.product?.metafield?.value || '', articolo: li.product?.title || li.title, img: li.image?.url || '', tipo: li.product?.productType || '', scarpa: RX_SCARPA.test(testo) }); quanti++; }
     });
-    if (quanti) inclusi.push({ oid, ordine: o.name, creato: o.createdAt, pezzi: quanti });
+    if (quanti) inclusi.push({ oid, ordine: numTLuxy(o.name, o.number), creato: o.createdAt, pezzi: quanti });
   });
   return { pezzi, ordini: inclusi, proposta: propostaColloDuomo(pezzi) };
 }
@@ -774,22 +774,24 @@ async function controllaTrackingDuomo(forza) {
 const DUOMO_SHEET_TOKEN = (process.env.DUOMO_SHEET_TOKEN || '').trim();
 const DUOMO_SHEET_QUEUE = 'duomo_sheet_queue_v1';
 const DUOMO_SHEET_WEBAPP = (process.env.DUOMO_SHEET_WEBAPP || '').trim();
+// v5.91: numero ordine TLuxy (#17689) al posto dei nomi marketplace tipo #miinto-uuid
+function numTLuxy(name, number) { const n = String(name || ''); if (/^#?\d+$/.test(n)) return n.charAt(0) === '#' ? n : '#' + n; return number ? '#' + number : n; }
 async function accodaRigheDuomo(orderGid, origine) {
   const oid = String(orderGid).split('/').pop();
   const kDone = 'duomo_sheet_fatto_' + oid;
   try { if (await kvGet(kDone)) return { gia: true }; } catch (_) {}
-  const d = await shopifyGraphQL('query($id:ID!){ order(id:$id){ id name createdAt tags lineItems(first:50){ edges{ node{ sku quantity currentQuantity product{ title metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { id: 'gid://shopify/Order/' + oid });
+  const d = await shopifyGraphQL('query($id:ID!){ order(id:$id){ id name number createdAt tags lineItems(first:50){ edges{ node{ sku quantity currentQuantity product{ title metafield(namespace:"tluxy", key:"mpn"){ value } } } } } } }', { id: 'gid://shopify/Order/' + oid });
   const o = d.order; if (!o) return { errore: 'ordine non trovato' };
   const dt = new Date(o.createdAt); const data = dt.toLocaleDateString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', year: 'numeric' });
   const ora = new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
   const righe = [];
   (o.lineItems.edges || []).map(e => e.node).filter(li => isDuoSku(li.sku) && (li.currentQuantity ?? li.quantity) > 0).forEach(li => {
     const q = li.currentQuantity ?? li.quantity;
-    for (let i = 0; i < q; i++) righe.push({ data, ordine: o.name, mpn: li.product?.metafield?.value || '', sku: li.sku, articolo: li.product?.title || '', firma: 'Scritto da ERP TLuxy · ' + ora });
+    for (let i = 0; i < q; i++) righe.push({ data, ordine: numTLuxy(o.name, o.number), mpn: li.product?.metafield?.value || '', sku: li.sku, articolo: li.product?.title || '', firma: 'Scritto da ERP TLuxy · ' + ora });
   });
   if (!righe.length) return { vuoto: true };
   let coda = []; try { coda = JSON.parse((await kvGet(DUOMO_SHEET_QUEUE)) || '[]'); } catch (_) {}
-  coda = coda.filter(r => r.ordine !== o.name).concat(righe.map((r, i) => ({ id: oid + '-' + i, ...r })));
+  coda = coda.filter(r => r.ordine !== numTLuxy(o.name, o.number)).concat(righe.map((r, i) => ({ id: oid + '-' + i, ...r })));
   await kvSetBody(DUOMO_SHEET_QUEUE, JSON.stringify(coda));
   try { await kvSetEx(kDone, 180 * 86400, '1'); } catch (_) {}
   // avvisa subito il foglio (web app Apps Script), così scrive senza aspettare il controllo orario
@@ -2675,7 +2677,7 @@ async function gestisciDuoNotOrdered(ordine) {
   const duo = (ordine.line_items || []).filter(li => isDuoSku(li.sku));
   const eur = n => '€' + Math.round(parseFloat(n) || 0).toLocaleString('it-IT');
   const mp = (() => { try { return riconosciMarketplace(ordine).config.nome; } catch (_) { return ordine.source_name || ''; } })();
-  const titolo = '⚠️ DUOMO NON ORDINATO · ' + ordine.name + ' · ' + mp;
+  const titolo = '⚠️ DUOMO NON ORDINATO · ' + numTLuxy(ordine.name, ordine.order_number) + ' · ' + mp;
   const testo = 'Il Duomo non ha potuto ordinare (articolo non più disponibile):\n' + duo.map(li => '• ' + li.title + (li.variant_title ? ' (' + li.variant_title + ')' : '') + ' · ' + li.sku).join('\n') + '\nTotale ordine ' + eur(ordine.total_price) + '. Da gestire: cancellare l’ordine o trovare il pezzo.';
   try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo, tags: ['warning'], priority: 5, click: ERP_PUBLIC_URL + '/' }) }); } catch (_) {}
   return 'notificato';
@@ -3909,6 +3911,7 @@ function renderRefunds(resi) {
 // v5.73: sigla fornitore (MM = Mantova Moda, DUO = Duomo) ovunque compaia un articolo
 function fornChipSku(sku) { sku = String(sku || ''); return /^AMM-/i.test(sku) ? '<span class="lo-forn lo-forn-mm" title="Fornitore Mantova Moda">MM</span>' : (/^DUO-/i.test(sku) ? '<span class="lo-forn" title="Fornitore Duomo">DUO</span>' : ''); }
 // v5.56.1: numero ordine corto (es. #miinto-b2ae…) per tenere le righe allineate
+function numTL(o) { var n = String((o && o.name) || ''); if (/^#?[0-9]+$/.test(n)) return n.charAt(0) === '#' ? n : '#' + n; return (o && o.order_number) ? '#' + o.order_number : n; }
 function loShortNum(n) { n = String(n || ''); return n.length > 14 ? n.slice(0, 13) + '…' : n; }
 // v5.56: bandierina paese di spedizione nella lista ordini
 function loFlag(cc) {
@@ -3920,7 +3923,7 @@ function loFlag(cc) {
 // v5.69: ordini Mantova Moda → bottone per il tag ATELIER READY (fa partire l'ordine su Atelier)
 function loAtelierBtn(o) {
   var pronto = String(o.tags || '').split(',').some(function (t) { return t.trim().toUpperCase() === 'ATELIER READY'; });
-  var n = String(o.name || ('#' + o.order_number)).replace(/[&<>"']/g, '');
+  var n = String(numTL(o)).replace(/[&<>"']/g, '');
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato ad Atelier</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" onclick="loAtelierReady(this)">Invia ad Atelier (tag ATELIER READY)</button></div>';
 }
@@ -4021,7 +4024,7 @@ function renderLastOrders(breakdown) {
     const fornChip = art.some(function (a) { return /^AMM-/i.test(a.sku || ''); }) ? '<span class="lo-forn lo-forn-mm" title="Fornitore Mantova Moda">MM</span>' : (art.some(function (a) { return /^DUO-/i.test(a.sku || ''); }) ? '<span class="lo-forn" title="Fornitore Duomo">DUO</span>' : '');
     const m = o.margine_netto || 0; const cls = m >= 0 ? 'pos' : 'neg';
     const reso = o.refund_status === 'partial' ? ' ↩️' : '';
-    return '<div class="lo-row" data-ord="' + esc(String(o.order_number || '')) + '"><div class="lo-top"><span class="lo-num" title="' + esc(o.name || ('#' + o.order_number)) + '">' + esc(loShortNum(o.name || ('#' + o.order_number))) + '</span>' + loFlag(o.country) + '<span class="lo-mp" style="background:' + (MP_COLORS[r.k] || '#8E8E8E') + ';color:' + mpTextColor(MP_COLORS[r.k]) + '">' + esc(r.nome) + '</span><span class="lo-time">' + quando + reso + '</span></div>' +
+    return '<div class="lo-row" data-ord="' + esc(String(o.order_number || '')) + '"><div class="lo-top"><span class="lo-num" title="' + esc(o.name || ('#' + o.order_number)) + '">' + esc(loShortNum(numTL(o))) + '</span>' + loFlag(o.country) + '<span class="lo-mp" style="background:' + (MP_COLORS[r.k] || '#8E8E8E') + ';color:' + mpTextColor(MP_COLORS[r.k]) + '">' + esc(r.nome) + '</span><span class="lo-time">' + quando + reso + '</span></div>' +
       '<div class="lo-price">€' + Math.round(o.fatturato || 0).toLocaleString('it-IT') + '</div>' +
       '<div class="lo-items" title="' + esc(testo) + '">' + fornChip + esc(testo) + '</div>' +
       '<div class="lo-marg ' + cls + '">' + (m >= 0 ? '+' : '−') + '€' + Math.abs(Math.round(m)).toLocaleString('it-IT') + ' · ' + (o.margine_percentuale || 0).toFixed(1) + '%</div>' + (fornChip.indexOf('lo-forn-mm') > -1 ? loAtelierBtn(o) : '') + '</div>';
@@ -4064,7 +4067,7 @@ function renderBreakdown(breakdown) {
     const detailRow = '<tr class="mp-detail" id="detail-' + r.key + '" style="display:none;"><td colspan="7" style="padding:0; background:var(--cream);"><div style="padding:16px;"><table class="detail-table"><thead><tr><th>Ordine</th><th>Data</th><th>Paese</th><th>Articoli</th><th class="num">Fatturato</th><th class="num">IVA</th><th class="num">Costo</th><th class="num">Fees MP</th><th class="num">Margine €</th><th class="num">%</th></tr></thead><tbody>' + 
       (r.dettaglio_ordini || []).map(o => {
         const dataFmt = o.created_at ? new Date(o.created_at).toLocaleDateString('it-IT', {day:'2-digit', month:'2-digit', year:'2-digit'}) : '—';
-        const orderNumFmt = o.name || ('#' + o.order_number);
+        const orderNumFmt = numTL(o);
         const articoli = (o.articoli || []).map(a => {
           // Margine netto unitario = allocato proporzionalmente sul fatturato del singolo articolo
           const totFatturatoOrdine = (o.articoli || []).reduce((s, x) => s + (x.prezzo_unit * x.quantity), 0);
@@ -5819,7 +5822,7 @@ function caricaOrdiniIeriInPerdita() {
     Object.keys(bm).forEach(function (k) { (bm[k].dettaglio_ordini || []).forEach(function (o) { if (o.margine_netto < 0 && !o.is_foreign_currency) righe.push({ mp: bm[k].nome, o: o }); }); });
     var head = '<div class="breakdown-title" style="margin:14px 0 4px;font-size:0.78rem;">Ordini di ieri in perdita (' + righe.length + ')</div>';
     if (!righe.length) { el.innerHTML = head + '<div class="alerts-ok">Nessun ordine in perdita ieri · margine netto totale €' + Math.round(d.margine_netto || 0).toLocaleString('it-IT') + '</div>'; return; }
-    el.innerHTML = head + righe.map(function (x) { return '<div class="alert-item critico"><span class="alert-dot"></span><div><strong>' + escAlert(x.o.name || ('#' + x.o.order_number)) + '</strong> · ' + escAlert(x.mp) + ' · venduto €' + Math.round(x.o.fatturato) + ' · margine €' + Math.round(x.o.margine_netto) + '<br><span style="color:var(--gray-500);font-size:0.78rem;">' + escAlert((x.o.articoli || []).map(function (a) { return a.title; }).join(', ')) + '</span></div></div>'; }).join('');
+    el.innerHTML = head + righe.map(function (x) { return '<div class="alert-item critico"><span class="alert-dot"></span><div><strong>' + escAlert(numTL(x.o)) + '</strong> · ' + escAlert(x.mp) + ' · venduto €' + Math.round(x.o.fatturato) + ' · margine €' + Math.round(x.o.margine_netto) + '<br><span style="color:var(--gray-500);font-size:0.78rem;">' + escAlert((x.o.articoli || []).map(function (a) { return a.title; }).join(', ')) + '</span></div></div>'; }).join('');
   }).catch(function () {});
 }
 setTimeout(function () { caricaDuoAlerts(false); }, 700);
