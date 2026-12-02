@@ -2806,7 +2806,7 @@ const LT_WEBHOOK_PATH = '/api/webhooks/products-lt';
 const LT_SYNC_PATH = '/api/cron/lord-taylor';
 const LT_TOPICS = ['products/create', 'products/update', 'inventory_levels/update'];
 const CRON_SECRET = process.env.CRON_SECRET || '';
-const LT_FIELDS = `id title status tags totalInventory tracksInventory variants(first: 20) { edges { node { price } } } metafield(namespace: "custom", key: "lord_taylor_cost") { id value }`;
+const LT_FIELDS = `id title vendor status tags totalInventory tracksInventory variants(first: 20) { edges { node { price } } } metafield(namespace: "custom", key: "lord_taylor_cost") { id value }`;
 
 function ltCosto(prezzo) {
   const cent = Math.round(parseFloat(prezzo) * 100);
@@ -2814,6 +2814,8 @@ function ltCosto(prezzo) {
 }
 function ltEscluso(p) {
   const tags = (p.tags || []).map(t => String(t).toUpperCase());
+  if (tags.includes('NO-LORDANDTAYLOR')) return true; // esclusione manuale per singolo prodotto
+  if (/jacquemus/i.test(p.vendor || '') && tags.includes('BAGS')) return true; // v5.51: borse Jacquemus escluse da L&T (Alessio, 2/12/2026)
   return tags.includes('TLX_PRODUCT:DUO') || tags.includes('TLX_PRODUCT:AMM') || tags.includes('DIFETTO') || /DIFETTO/i.test(p.title || '');
 }
 // Ritorna le operazioni necessarie per un prodotto (vuoto se già allineato: evita loop di webhook).
@@ -2856,7 +2858,7 @@ async function ltSincronizzaProdotto(gid) {
 // Recupero: prodotti attivi senza tag (nuovi o persi) + prodotti esclusi che hanno ancora il tag.
 async function ltSincronizzaTutto(budgetMs = 50000) {
   const t0 = Date.now(), tot = { tag_aggiunti: 0, tag_rimossi: 0, mf_scritti: 0, mf_cancellati: 0, saltati: {}, controllati: 0, completo: true };
-  const ricerche = [`status:active AND inventory_total:>0 AND -tag:${LT_TAG} AND -tag:'TLX_PRODUCT:DUO' AND -tag:'TLX_PRODUCT:AMM' AND -tag:DIFETTO`, `tag:${LT_TAG} AND (tag:'TLX_PRODUCT:DUO' OR tag:'TLX_PRODUCT:AMM' OR tag:DIFETTO)`, `tag:${LT_TAG} AND inventory_total:<=0`];
+  const ricerche = [`status:active AND inventory_total:>0 AND -tag:${LT_TAG} AND -tag:'TLX_PRODUCT:DUO' AND -tag:'TLX_PRODUCT:AMM' AND -tag:DIFETTO AND -tag:NO-LORDANDTAYLOR`, `tag:${LT_TAG} AND (tag:'TLX_PRODUCT:DUO' OR tag:'TLX_PRODUCT:AMM' OR tag:DIFETTO OR tag:NO-LORDANDTAYLOR OR (vendor:Jacquemus AND tag:BAGS))`, `tag:${LT_TAG} AND inventory_total:<=0`];
   for (const q of ricerche) {
     let after = null, giri = 0;
     while (true) {
