@@ -2798,7 +2798,7 @@ async function giglioImporta({ dry = false } = {}) {
 }
 
 // ============ v5.48 LORD & TAYLOR: tag LORDANDTAYLOR + metafield custom.lord_taylor_cost ============
-// Regola: prodotti ATTIVI, esclusi DUOMO (tag TLX_PRODUCT:DUO) e DIFETTO (tag o titolo).
+// Regola: prodotti ATTIVI, esclusi DUOMO (tag TLX_PRODUCT:DUO), MANTOVA MODA (tag TLX_PRODUCT:AMM, v5.50) e DIFETTO (tag o titolo).
 // lord_taylor_cost = prezzo scontato (variant price) × 0,76 arrotondato per eccesso all'euro (.00).
 // Se le varianti hanno prezzi diversi il prodotto non viene toccato (caso anomalo da verificare a mano).
 const LT_TAG = 'LORDANDTAYLOR';
@@ -2814,7 +2814,7 @@ function ltCosto(prezzo) {
 }
 function ltEscluso(p) {
   const tags = (p.tags || []).map(t => String(t).toUpperCase());
-  return tags.includes('TLX_PRODUCT:DUO') || tags.includes('DIFETTO') || /DIFETTO/i.test(p.title || '');
+  return tags.includes('TLX_PRODUCT:DUO') || tags.includes('TLX_PRODUCT:AMM') || tags.includes('DIFETTO') || /DIFETTO/i.test(p.title || '');
 }
 // Ritorna le operazioni necessarie per un prodotto (vuoto se già allineato: evita loop di webhook).
 function ltAzioni(p) {
@@ -2856,7 +2856,7 @@ async function ltSincronizzaProdotto(gid) {
 // Recupero: prodotti attivi senza tag (nuovi o persi) + prodotti esclusi che hanno ancora il tag.
 async function ltSincronizzaTutto(budgetMs = 50000) {
   const t0 = Date.now(), tot = { tag_aggiunti: 0, tag_rimossi: 0, mf_scritti: 0, mf_cancellati: 0, saltati: {}, controllati: 0, completo: true };
-  const ricerche = [`status:active AND inventory_total:>0 AND -tag:${LT_TAG} AND -tag:'TLX_PRODUCT:DUO' AND -tag:DIFETTO`, `tag:${LT_TAG} AND (tag:'TLX_PRODUCT:DUO' OR tag:DIFETTO)`, `tag:${LT_TAG} AND inventory_total:<=0`];
+  const ricerche = [`status:active AND inventory_total:>0 AND -tag:${LT_TAG} AND -tag:'TLX_PRODUCT:DUO' AND -tag:'TLX_PRODUCT:AMM' AND -tag:DIFETTO`, `tag:${LT_TAG} AND (tag:'TLX_PRODUCT:DUO' OR tag:'TLX_PRODUCT:AMM' OR tag:DIFETTO)`, `tag:${LT_TAG} AND inventory_total:<=0`];
   for (const q of ricerche) {
     let after = null, giri = 0;
     while (true) {
@@ -6033,6 +6033,24 @@ export default async function handler(req, res) {
         if (e && (e.tag_aggiunti || e.tag_rimossi || e.mf_scritti || e.mf_cancellati)) console.log('[lord-taylor webhook]', gid, JSON.stringify(e));
       } catch (e) { console.log('[lord-taylor webhook] errore', e.message); }
       return res.status(200).json({ ok: true });
+    }
+    // v5.50: elenco SKU Lord & Taylor (prodotti col tag) con controllo del metafield, per l'invio a L&T
+    if (req.method === 'GET' && path === '/api/export/lord-taylor') {
+      const bearer = String(req.headers['authorization'] || '');
+      if (!((CRON_SECRET && bearer === 'Bearer ' + CRON_SECRET) || getAuthenticatedUser(req))) return res.status(401).json({ ok: false });
+      try {
+        const righe = []; let after = null;
+        do {
+          const d = await shopifyGraphQL(`query($a: String) { products(first: 50, after: $a, query: "tag:${LT_TAG}") { pageInfo { hasNextPage endCursor } nodes { legacyResourceId title vendor handle status tags totalInventory metafield(namespace: "custom", key: "lord_taylor_cost") { value } variants(first: 50) { nodes { sku barcode price compareAtPrice inventoryQuantity selectedOptions { name value } } } } } }`, { a: after });
+          for (const p of d.products.nodes) {
+            const prezzi = [...new Set(p.variants.nodes.map(v => v.price))];
+            const atteso = prezzi.length === 1 ? ltCosto(prezzi[0]) : null;
+            for (const v of p.variants.nodes) righe.push({ product_id: p.legacyResourceId, handle: p.handle, title: p.title, vendor: p.vendor, status: p.status, escluso: ltEscluso(p), tags: p.tags.filter(t => /^TLX_PRODUCT:|^DIFETTO$|^OUTOFSTOCK$/i.test(t)).join(' '), sku: v.sku, barcode: v.barcode, taglia: (v.selectedOptions || []).map(o => o.value).join(' / '), qta: v.inventoryQuantity, prezzo: v.price, compare_at: v.compareAtPrice, lt_cost: p.metafield?.value ?? null, lt_cost_atteso: atteso });
+          }
+          after = d.products.pageInfo.hasNextPage ? d.products.pageInfo.endCursor : null;
+        } while (after);
+        return res.json({ ok: true, righe });
+      } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
     }
     // Sincronizzazione completa (cron Vercel giornaliero, o chiamata con Bearer CRON_SECRET / utente loggato)
     if (req.method === 'GET' && path === LT_SYNC_PATH) {
