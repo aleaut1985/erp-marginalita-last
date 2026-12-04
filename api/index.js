@@ -21,7 +21,7 @@ const ERP_PASS_HASH = (process.env.ERP_PASS_HASH || '').trim();
 const PASSWORD_AUTH = !!(ERP_USER && ERP_PASS_HASH.includes(':'));
 const PASSKEY_AUTH = !PASSWORD_AUTH && process.env.PASSKEY_AUTH === '1';
 const PASSKEY_SETUP_CODE = (process.env.PASSKEY_SETUP_CODE || '').trim();
-const AUTH_SESSION_DAYS = (PASSKEY_AUTH || PASSWORD_AUTH) ? 30 : 7;
+const AUTH_SESSION_DAYS = 30;
 const MAGIC_LINK_MINUTES = 15;
 const MAGIC_LINK_RATE_LIMIT = 3; // max 3 magic link/ora per email
 const AUTH_ENABLED = PASSWORD_AUTH || PASSKEY_AUTH || !!(RESEND_API_KEY && ALLOWED_EMAILS.length > 0);
@@ -152,6 +152,19 @@ async function adsPeriodo(da, a) {
 }
 // v5.70: utenti aggiuntivi (es. Floriana) salvati in KV come { email: 'salt:hash' }; li gestisce solo l'amministratore da /utenti
 const UTENTI_KEY = 'erp:utenti:v1';
+// v5.92: lettura utenti che distingue "KV non risponde" (null) da "utente tolto", con cache 5 min
+let MEM_UTENTI = { t: 0, v: null };
+async function utentiExtraSicuro() {
+  if (MEM_UTENTI.v && Date.now() - MEM_UTENTI.t < 5 * 60000) return MEM_UTENTI.v;
+  if (!KV_ENABLED) return null;
+  try {
+    const r = await fetch(`${KV_REST_API_URL}/get/${encodeURIComponent(UTENTI_KEY)}`, { headers: { 'Authorization': `Bearer ${KV_REST_API_TOKEN}` } });
+    if (!r.ok) return MEM_UTENTI.v;
+    const d = await r.json(); const o = d.result ? JSON.parse(d.result) : {};
+    if (!o || typeof o !== 'object') return MEM_UTENTI.v;
+    MEM_UTENTI = { t: Date.now(), v: o }; return o;
+  } catch (e) { return MEM_UTENTI.v; }
+}
 async function utentiExtra() { try { const v = await kvGet(UTENTI_KEY); const o = v ? JSON.parse(v) : {}; return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; } }
 function hashPassword(pass) { const salt = crypto.randomBytes(16); return salt.toString('hex') + ':' + crypto.scryptSync(String(pass), salt, 64, { N: 16384, r: 8, p: 1 }).toString('hex'); }
 function hashOk(pass, stored) { try { const [salt, hash] = String(stored).split(':'); const calc = crypto.scryptSync(String(pass || ''), Buffer.from(salt, 'hex'), 64, { N: 16384, r: 8, p: 1 }); return crypto.timingSafeEqual(calc, Buffer.from(hash, 'hex')); } catch (e) { return false; } }
@@ -6158,7 +6171,7 @@ export default async function handler(req, res) {
         else {
           let salvato;
           if (email === ERP_USER) salvato = await kvSetBody('erp:admin_hash', hashPassword(pass));
-          else { const ux = await utentiExtra(); ux[email] = hashPassword(pass); salvato = await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); }
+          else { MEM_UTENTI = { t: 0, v: null }; const ux = await utentiExtraSicuro(); if (ux) { ux[email] = hashPassword(pass); salvato = await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); MEM_UTENTI = { t: 0, v: null }; } }
           if (salvato) { await kvDel('erp:invito:' + t); return res.status(200).send(pagina('<h1>Fatto!</h1><p>La tua password è impostata. Per entrare usa come utente <b>' + email + '</b> e la password che hai scelto.</p><a class="btn" href="/login">Vai al login</a>')); }
           errore = 'Errore nel salvataggio, riprova.';
         }
@@ -6454,9 +6467,11 @@ export default async function handler(req, res) {
 
     // v5.70: un utente aggiuntivo rimosso da /utenti perde subito l'accesso
     if (AUTH_ENABLED && authUser && !isAdmin(authUser) && String(authUser.email).startsWith('utente:')) {
-      const ux = await utentiExtra();
-      if (!ux[String(authUser.email).slice(7)]) { clearAuthCookie(res); if (req.method === 'GET' && !path.startsWith('/api/')) { res.writeHead(302, { Location: '/login' }); return res.end(); } return res.status(401).json({ success: false, error: 'Accesso revocato', auth_required: true }); }
+      const ux = await utentiExtraSicuro();
+      if (ux && !ux[String(authUser.email).slice(7)]) { clearAuthCookie(res); if (req.method === 'GET' && !path.startsWith('/api/')) { res.writeHead(302, { Location: '/login' }); return res.end(); } return res.status(401).json({ success: false, error: 'Accesso revocato', auth_required: true }); }
     }
+    // v5.92: sessione che si rinnova da sola: chi usa l'ERP resta collegato 30 giorni dall'ultimo accesso
+    if (AUTH_ENABLED && authUser && authUser.expiresAt && authUser.email !== 'auth-disabled' && (authUser.expiresAt - Date.now()) < (AUTH_SESSION_DAYS - 1) * 86400000 && !res.headersSent) { try { setAuthCookie(res, authUser.email); } catch (_) {} }
     if (path === '/utenti') {
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (!isAdmin(authUser)) return res.status(403).send('Solo l’amministratore può gestire gli utenti.');
@@ -6464,11 +6479,12 @@ export default async function handler(req, res) {
       if (req.method === 'POST') {
         let raw = ''; if (Buffer.isBuffer(req.body)) raw = req.body.toString('utf8'); else if (req.body && typeof req.body === 'object') raw = new URLSearchParams(req.body).toString(); else if (typeof req.body === 'string') raw = req.body; else await new Promise((ok, ko) => { req.on('data', c => raw += c); req.on('end', ok); req.on('error', ko); });
         const f = new URLSearchParams(raw); const email = String(f.get('email') || '').trim().toLowerCase();
-        const ux = await utentiExtra();
-        if (f.get('azione') === 'rimuovi') { delete ux[email]; await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); msg = 'Accesso tolto a ' + email; }
+        MEM_UTENTI = { t: 0, v: null }; const ux = await utentiExtraSicuro();
+        if (!ux) msg = 'Archivio utenti non raggiungibile, riprova tra poco';
+        else if (f.get('azione') === 'rimuovi') { delete ux[email]; await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); MEM_UTENTI = { t: 0, v: null }; msg = 'Accesso tolto a ' + email; }
         else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email === ERP_USER) msg = 'Email non valida';
         else if (String(f.get('password') || '').length < 10) msg = 'La password deve avere almeno 10 caratteri';
-        else { ux[email] = hashPassword(f.get('password')); const okSalva = await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); msg = okSalva ? 'Utente ' + email + ' aggiunto: può entrare con questa email e la password scelta' : 'Errore nel salvataggio, riprova'; }
+        else { ux[email] = hashPassword(f.get('password')); const okSalva = await kvSetBody(UTENTI_KEY, JSON.stringify(ux)); MEM_UTENTI = { t: 0, v: null }; msg = okSalva ? 'Utente ' + email + ' aggiunto: può entrare con questa email e la password scelta' : 'Errore nel salvataggio, riprova'; }
       }
       return res.status(200).send(utentiPage(Object.keys(await utentiExtra()).sort(), msg));
     }
