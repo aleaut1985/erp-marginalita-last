@@ -2667,7 +2667,7 @@ async function inviaNotificaDuo(ordine, m) {
   const haDuo = (ordine.line_items || []).some(li => isDuoSku(li.sku));
   const haMM = (ordine.line_items || []).some(li => isMMSku(li.sku));
   const titolo = (haMM ? '🟣 MANTOVA MODA · ' : '') + eur(m.incasso) + ' · margine ' + eur(m.margine) + ' (' + Math.round(m.pct) + '%) · ' + m.mp + (haDuo ? ' · DUOMO' : '') + (m.mancanti ? ' · costo mancante' : '');
-  const testo = '#' + ordine.order_number + '\n' + (ordine.line_items || []).map(li => '• ' + li.title + (li.variant_title ? ' – ' + li.variant_title : '') + ' ×' + li.quantity + (fornitoreSku(li.sku) ? ' (' + fornitoreSku(li.sku) + (isMMSku(li.sku) ? ' · SKU ' + li.sku : '') + ')' : '')).join('\n') + (haMM ? '\n\nDa ordinare a Mantova Moda (spedizione a TLuxy con etichetta TLuxy).\n👉 Tocca qui e premi "Invia ad Atelier" per mettere il tag ATELIER READY.' : '');
+  const testo = '#' + ordine.order_number + '\n' + (ordine.line_items || []).map(li => '• ' + li.title + (li.variant_title ? ' – ' + li.variant_title : '') + ' ×' + li.quantity + (fornitoreSku(li.sku) ? ' (' + fornitoreSku(li.sku) + (isMMSku(li.sku) ? ' · SKU ' + li.sku : '') + ')' : '')).join('\n') + (haMM ? '\n\nDa ordinare a Mantova Moda (spedizione a TLuxy con etichetta TLuxy).\n👉 Tocca qui e premi "Invia ad Atelier" per mettere il tag ATELIER READY.' : '') + (haDuo ? '\n\nDa ordinare al Duomo.\n👉 Tocca qui e premi "Invia a Duomo" per mettere il tag XMAG READY (subito, sennò l\'ordine torna indietro).' : '');
   const esiti = [];
   if (NTFY_TOPIC) {
     try { const r = await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo, tags: [m.margine < 0 ? 'red_circle' : (haMM ? 'purple_circle' : (haDuo ? 'large_orange_diamond' : 'shopping_bags'))], priority: haMM ? 5 : ((m.margine < 0 || haDuo) ? 4 : 3), click: ERP_PUBLIC_URL + '/?ordine=' + encodeURIComponent(ordine.order_number) + '#ordini' }) }); esiti.push('ntfy ' + r.status); } catch (e) { esiti.push('ntfy errore ' + e.message); }
@@ -3956,11 +3956,12 @@ function loFlag(cc) {
   return '<span class="lo-flag" title="' + cc + '" aria-label="Paese ' + cc + '">' + f + '</span>';
 }
 // v5.69: ordini Mantova Moda → bottone per il tag ATELIER READY (fa partire l'ordine su Atelier)
-function loAtelierBtn(o) {
-  var pronto = String(o.tags || '').split(',').some(function (t) { return t.trim().toUpperCase() === 'ATELIER READY'; });
+function loAtelierBtn(o, tipo) {
+  var isDuo = tipo === 'duo', TAGN = isDuo ? 'XMAG READY' : 'ATELIER READY', DEST = isDuo ? 'Duomo' : 'Atelier';
+  var pronto = String(o.tags || '').split(',').some(function (t) { return t.trim().toUpperCase() === TAGN; });
   var n = String(numTL(o)).replace(/[&<>"']/g, '');
-  return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato ad Atelier</div>'
-    : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" onclick="loAtelierReady(this)">Invia ad Atelier (tag ATELIER READY)</button></div>';
+  return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato a ' + DEST + '</div>'
+    : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" data-tipo="' + (isDuo ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Invia a ' + DEST + ' (tag ' + TAGN + ')</button></div>';
 }
 var MKP_N = { dac: 0, sdh: 0 };
 function aggiornaBadgeMkp() { var b = document.getElementById('mkp-badge'); if (!b) return; var n = MKP_N.dac + MKP_N.sdh; b.textContent = n; b.hidden = !n; }
@@ -4062,7 +4063,7 @@ function renderLastOrders(breakdown) {
     return '<div class="lo-row" data-ord="' + esc(String(o.order_number || '')) + '"><div class="lo-top"><span class="lo-num" title="' + esc(o.name || ('#' + o.order_number)) + '">' + esc(loShortNum(numTL(o))) + '</span>' + loFlag(o.country) + '<span class="lo-mp" style="background:' + (MP_COLORS[r.k] || '#8E8E8E') + ';color:' + mpTextColor(MP_COLORS[r.k]) + '">' + esc(r.nome) + '</span><span class="lo-time">' + quando + reso + '</span></div>' +
       '<div class="lo-price">€' + Math.round(o.fatturato || 0).toLocaleString('it-IT') + '</div>' +
       '<div class="lo-items" title="' + esc(testo) + '">' + fornChip + esc(testo) + '</div>' +
-      '<div class="lo-marg ' + cls + '">' + (m >= 0 ? '+' : '−') + '€' + Math.abs(Math.round(m)).toLocaleString('it-IT') + ' · ' + (o.margine_percentuale || 0).toFixed(1) + '%</div>' + (fornChip.indexOf('lo-forn-mm') > -1 ? loAtelierBtn(o) : '') + '</div>';
+      '<div class="lo-marg ' + cls + '">' + (m >= 0 ? '+' : '−') + '€' + Math.abs(Math.round(m)).toLocaleString('it-IT') + ' · ' + (o.margine_percentuale || 0).toFixed(1) + '%</div>' + (art.some(function (a) { return /^AMM-/i.test(a.sku || ''); }) ? loAtelierBtn(o, 'mm') : '') + (art.some(function (a) { return /^DUO-/i.test(a.sku || ''); }) ? loAtelierBtn(o, 'duo') : '') + '</div>';
   }).join('');
   if (cnt) cnt.textContent = righe.length > 3 ? righe.length + ' · scorri per vederli tutti' : String(righe.length);
   list.scrollTop = 0; box.hidden = false;
