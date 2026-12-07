@@ -2642,6 +2642,26 @@ async function margineOrdineSingolo(ordineRaw) {
   const ris = calcolaMarginalita(lordo, iva, costo, sped, mp.config, mp.key);
   return { mp: mp.config.nome, incasso: lordo, margine: ris.margine_netto, pct: lordo > 0 ? ris.margine_netto / lordo * 100 : 0, mancanti: errori.length };
 }
+// v5.93: gli ordini marketplace (es. #miinto-…) ricevono come tag il nostro numero (es. 17836), così si trovano cercandolo in Shopify
+async function tagNumeroOrdine(id, name, number, tags) {
+  const n = String(number || '').trim(); if (!id || !n || /^#?\d+$/.test(String(name || ''))) return false;
+  const lista = Array.isArray(tags) ? tags : String(tags || '').split(',').map(t => t.trim());
+  if (lista.includes(n)) return false;
+  const gid = String(id).startsWith('gid://') ? String(id) : 'gid://shopify/Order/' + id;
+  const d = await shopifyGraphQL('mutation($id:ID!,$t:[String!]!){ tagsAdd(id:$id, tags:$t){ userErrors{ message } } }', { id: gid, t: [n] });
+  const err = d.tagsAdd && d.tagsAdd.userErrors && d.tagsAdd.userErrors[0]; if (err) throw new Error(err.message);
+  return true;
+}
+async function tagNumeriRecenti(giorni) {
+  const da = new Date(Date.now() - (giorni || 3) * 86400000).toISOString().slice(0, 10);
+  let after = null, fatti = 0, visti = 0, errori = [];
+  do {
+    const d = await shopifyGraphQL('query($q:String,$a:String){ orders(first:100, after:$a, query:$q){ pageInfo{ hasNextPage endCursor } nodes{ id name number tags } } }', { q: 'created_at:>=' + da, a: after });
+    for (const o of d.orders.nodes) { visti++; try { if (await tagNumeroOrdine(o.id, o.name, o.number, o.tags)) fatti++; } catch (e) { errori.push(o.name + ': ' + e.message); } }
+    after = d.orders.pageInfo.hasNextPage ? d.orders.pageInfo.endCursor : null;
+  } while (after && visti < 5000);
+  return { da, visti, taggati: fatti, errori: errori.slice(0, 10) };
+}
 async function inviaNotificaDuo(ordine, m) {
   const eur = n => '€' + Math.round(n || 0).toLocaleString('it-IT');
   const haDuo = (ordine.line_items || []).some(li => isDuoSku(li.sku));
@@ -6020,6 +6040,7 @@ export default async function handler(req, res) {
       if (!ok) { console.log('[webhook] HMAC non valido'); return res.status(401).json({ ok: false }); }
       try {
         const ordine = JSON.parse(raw);
+        try { await tagNumeroOrdine(ordine.id, ordine.name, ordine.order_number, ordine.tags); } catch (e) { console.log('[tag-numero]', ordine.name, e.message); }
         if (!notificatiDuo.has(ordine.id)) {
           notificatiDuo.add(ordine.id);
           const m = await margineOrdineSingolo(ordine);
@@ -6188,11 +6209,12 @@ export default async function handler(req, res) {
     }
     if (req.method === 'GET' && path === '/api/cron/duomo-dhl') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
-      try { const trk = await controllaTrackingDuomo(true).catch(e => ({ errore: e.message })); return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()), trk }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+      try { const trk = await controllaTrackingDuomo(true).catch(e => ({ errore: e.message })); const tagnum = await tagNumeriRecenti(4).catch(e => ({ errore: e.message })); return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()), trk, tagnum }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
     }
     if (req.method === 'GET' && path === '/api/atelier-diag') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
       if (query.get('offerte')) { const kv = async (cmd) => (await (await fetch(KV_REST_API_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + KV_REST_API_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) })).json()).result; let cur = '0', keys = []; do { const r = await kv(['SCAN', cur, 'MATCH', 'pa:offer:*', 'COUNT', '500']); cur = r[0]; keys = keys.concat(r[1]); } while (cur !== '0' && keys.length < 2000); const out = []; for (const k of keys) { try { const o = JSON.parse(await kv(['GET', k])); out.push({ email: o.email, title: o.title, nuovo: o.nuovo, prezzo: o.prezzo, creata: o.creata, scade: o.scade, email_inviata: o.email_inviata, email_errore: o.email_errore, code: o.code }); } catch (_) {} } out.sort((a, b) => String(b.creata).localeCompare(String(a.creata))); return res.json(out.slice(0, 15)); }
+      if (query.get('tagnum')) return res.json(await tagNumeriRecenti(Number(query.get('tagnum')) || 3));
       if (query.get('prodcoll')) return res.json(await shopifyGraphQL('query($id:ID!){ product(id:$id){ title tags collections(first:30){ nodes{ handle title } } } }', { id: 'gid://shopify/Product/' + query.get('prodcoll') }));
       if (query.get('ordsc')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name createdAt sourceName totalDiscountsSet{ shopMoney{ amount } } discountApplications(first:5){ nodes{ __typename value{ ... on PricingPercentageValue{ percentage } } ... on AutomaticDiscountApplication{ title } ... on DiscountCodeApplication{ code } } } } } }', { q: query.get('ordsc') }));
       if (query.get('sposta')) { const pid = 'gid://shopify/Product/' + query.get('sposta').replace(/\D/g, ''); const da = 'gid://shopify/Collection/' + String(query.get('da')).replace(/\D/g, ''); const a = 'gid://shopify/Collection/' + String(query.get('a')).replace(/\D/g, ''); const r1 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionAddProducts(id:$id, productIds:$p){ userErrors{ message } } }', { id: a, p: [pid] }); const r2 = await shopifyGraphQL('mutation($id:ID!,$p:[ID!]!){ collectionRemoveProducts(id:$id, productIds:$p){ job{ id } userErrors{ message } } }', { id: da, p: [pid] }); const chk = await shopifyGraphQL('query($id:ID!){ product(id:$id){ title collections(first:60){ nodes{ handle } } } }', { id: pid }); return res.json({ r1, r2, chk }); }
