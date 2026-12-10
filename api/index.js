@@ -525,6 +525,31 @@ async function atelierReady(nome, oidIn, dry, tipo) {
   if (tp === 'duo') { try { await accodaRigheDuomo(o.id, 'tag da ERP'); } catch (e) { console.log('[duomo-sheet]', e.message); } }
   return ({ success: true });
 }
+// v5.95: evento Bradery — file di Bradery caricato nell'ERP, margine per articolo con il costo Shopify
+const BRADERY_KEY = 'bradery_evento_v1';
+async function costiPerSku(skus) {
+  const out = {};
+  for (let i = 0; i < skus.length; i += 40) {
+    const d = await shopifyGraphQL('query($q:String){ productVariants(first:100, query:$q){ nodes{ sku price inventoryQuantity inventoryItem{ unitCost{ amount } } product{ status } } } }', { q: skus.slice(i, i + 40).map(x => 'sku:"' + String(x).replace(/"/g, '') + '"').join(' OR ') });
+    for (const v of d.productVariants.nodes) { const prev = out[v.sku]; if (prev && prev.st === 'ACTIVE') continue; out[v.sku] = { costo: v.inventoryItem?.unitCost?.amount != null ? parseFloat(v.inventoryItem.unitCost.amount) : null, sito: v.price != null ? parseFloat(v.price) : null, stock: v.inventoryQuantity, st: v.product?.status }; }
+  }
+  return out;
+}
+async function braderyEvento(nuovo) {
+  let ev = null;
+  if (nuovo) { ev = { nome: String(nuovo.nome || 'Evento Bradery').slice(0, 120), caricato: new Date().toISOString(), da: String(nuovo.da || '').slice(0, 80), righe: (nuovo.righe || []).slice(0, 3000).map(r => ({ sku: String(r.sku || '').trim(), brand: String(r.brand || '').slice(0, 80), titolo: String(r.titolo || '').slice(0, 200), taglia: String(r.taglia || '').slice(0, 30), retail: +r.retail || 0, prezzo: +r.prezzo || 0, fatt: +r.fatt || 0, qty: parseInt(r.qty) || 0 })).filter(r => r.sku) }; await kvSetBody(BRADERY_KEY, JSON.stringify(ev)); }
+  else { try { ev = JSON.parse(await kvGet(BRADERY_KEY) || 'null'); } catch (_) {} }
+  if (!ev) return { vuoto: true };
+  const c = await costiPerSku([...new Set(ev.righe.map(r => r.sku))]);
+  let fatt = 0, costo = 0, pezzi = 0, perdita = 0, bassi = 0, senza = 0;
+  const righe = ev.righe.map(r => {
+    const x = c[r.sku] || {}; const cs = x.costo; const m = cs != null ? r.fatt - cs : null;
+    let min30 = null; if (m != null && m < 30 && r.fatt > 0 && r.prezzo > 0) { min30 = Math.ceil((cs + 30) / (r.fatt / r.prezzo)); if (r.retail) min30 = Math.min(min30, r.retail); }
+    if (cs == null) senza++; else { fatt += r.fatt * r.qty; costo += cs * r.qty; pezzi += r.qty; if (m < 0) perdita++; else if (m < 30) bassi++; }
+    return { ...r, costo: cs, margine: m, pct: m != null && r.fatt ? m / r.fatt * 100 : null, min30, sito: x.sito ?? null, stock: x.stock ?? null };
+  }).sort((a, b) => (a.margine == null ? 1e9 : a.margine) - (b.margine == null ? 1e9 : b.margine));
+  return { nome: ev.nome, caricato: ev.caricato, da: ev.da, righe, tot: { articoli: righe.length, pezzi, fatt, costo, margine: fatt - costo, pct: fatt ? (fatt - costo) / fatt * 100 : 0, perdita, bassi, senza } };
+}
 // v5.80: riassortimento borse — venduti ultimi 45 gg (netto resi, tutti i canali, no DUO/MM) e ordine consigliato per i 45 gg successivi
 async function riassortimentoBorse(giorni = 45) {
   const ck = 'riass_borse_v1_' + giorni;
@@ -3360,6 +3385,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .dac-m { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; } .dac-m.ok { color: var(--green-dark); } .dac-m.mid { color: #8B6914; } .dac-m.low { color: #B42318; } .dac-m.na { color: var(--gray-500); font-weight: 500; }
   .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
   .tab-badge { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 4px; border-radius: 999px; background: #B42318; color: #fff; font-size: 0.66rem; font-weight: 600; line-height: 18px; text-align: center; vertical-align: 1px; } .tab-badge[hidden] { display: none; }
+  .brd-up { font-size: 0.74rem; font-weight: 600; border: 1px solid var(--gray-300, #d8d0c0); border-radius: 999px; padding: 6px 12px; cursor: pointer; white-space: nowrap; } .brd-up:hover { background: var(--gray-50, #faf7f1); }
+  .brd-kpi { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 12px; } .brd-kpi div { flex: 1 1 120px; background: var(--gray-50, #faf7f1); border-radius: 10px; padding: 8px 10px; } .brd-kpi small { display: block; font-size: 0.64rem; color: var(--gray-500); } .brd-kpi b { font-size: 0.95rem; }
+  .brd-tw { max-height: 460px; overflow: auto; border-top: 1px solid var(--gray-200, #e8e2d6); } .brd-t { width: 100%; border-collapse: collapse; font-size: 0.74rem; } .brd-t th { position: sticky; top: 0; background: #fff; text-align: right; font-weight: 600; padding: 7px 8px; border-bottom: 1px solid var(--gray-200, #e8e2d6); white-space: nowrap; } .brd-t td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--gray-100, #f2ede4); white-space: nowrap; } .brd-t th:first-child, .brd-t td:first-child { text-align: left; white-space: normal; min-width: 180px; } .brd-t td small { display: block; color: var(--gray-500); font-size: 0.64rem; } .brd-neg { background: #fdecee; } .brd-low { background: #fff7e0; } .brd-t .neg { color: #b4232c; font-weight: 600; }
   .sdh { border: 1px solid var(--gray-200, #e8e2d6); border-radius: 14px; background: #fff; margin: 0 0 16px; overflow: hidden; }
   .sdh-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; } .sdh-top b { font-size: 0.86rem; font-weight: 600; } .sdh-top small { display: block; font-size: 0.68rem; color: var(--gray-500); }
   .sdh-n { font-size: 1.2rem; font-weight: 600; min-width: 34px; text-align: center; padding: 2px 10px; border-radius: 999px; background: var(--gray-100); } .sdh-n.on { background: #FFF4E5; color: #8B4A00; }
@@ -3648,6 +3676,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="section-header"><div><div class="section-title">MKP · Ordini e spedizioni</div><div class="section-subtitle">Duomo, Mantova Moda e spedizione DHL Duomo → TLuxy</div></div></div>
       <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
+      <div class="sdh" id="bradery-box"><div class="sdh-top"><div><b>🛍️ Evento Bradery · margine per articolo</b><small id="brd-sub">Carica il file articoli che manda Bradery (xlsx)</small></div><label class="brd-up">Carica file<input type="file" id="brd-file" accept=".xlsx,.xls,.csv" hidden onchange="brdCarica(this)"></label></div><div id="brd-body"><div class="dac-empty">Caricamento…</div></div></div>
     </div>
   </div>
   <div id="bestsellers-tab" class="tab-content">
@@ -3963,8 +3992,41 @@ function loAtelierBtn(o, tipo) {
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato a ' + DEST + '</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" data-tipo="' + (isDuo ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Invia a ' + DEST + ' (tag ' + TAGN + ')</button></div>';
 }
-var MKP_N = { dac: 0, sdh: 0 };
-function aggiornaBadgeMkp() { var b = document.getElementById('mkp-badge'); if (!b) return; var n = MKP_N.dac + MKP_N.sdh; b.textContent = n; b.hidden = !n; }
+function brdEur(n) { return n == null ? '—' : '€' + Math.round(n).toLocaleString('it-IT'); }
+function brdRender(d) {
+  var body = document.getElementById('brd-body'), sub = document.getElementById('brd-sub'); if (!body) return;
+  if (!d || d.vuoto) { body.innerHTML = '<div class="dac-empty">Nessun evento caricato. Premi “Carica file” e scegli l’xlsx di Bradery.</div>'; MKP_N.brd = 0; aggiornaBadgeMkp(); return; }
+  var esc = function (t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var t = d.tot; sub.textContent = esc(d.nome) + ' · caricato il ' + new Date(d.caricato).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' · costi Shopify aggiornati ora';
+  var kpi = '<div class="brd-kpi"><div><small>Articoli / pezzi</small><b>' + t.articoli + ' / ' + t.pezzi + '</b></div><div><small>Fatturato Bradery (tutto venduto)</small><b>' + brdEur(t.fatt) + '</b></div><div><small>Costo</small><b>' + brdEur(t.costo) + '</b></div><div><small>Margine</small><b>' + brdEur(t.margine) + ' · ' + t.pct.toFixed(1) + '%</b></div><div><small>In perdita / sotto 30 €</small><b' + (t.perdita ? ' class="neg"' : '') + '>' + t.perdita + ' / ' + t.bassi + '</b></div>' + (t.senza ? '<div><small>Senza costo su Shopify</small><b class="neg">' + t.senza + '</b></div>' : '') + '</div>';
+  var rows = d.righe.map(function (r) {
+    var cls = r.margine == null ? '' : (r.margine < 0 ? 'brd-neg' : (r.margine < 30 ? 'brd-low' : ''));
+    return '<tr class="' + cls + '"><td>' + esc(r.titolo) + '<small>' + esc(r.brand) + ' · ' + esc(r.taglia) + ' · ' + esc(r.sku) + '</small></td><td>' + r.qty + '</td><td>' + brdEur(r.retail) + '</td><td>' + brdEur(r.prezzo) + '</td><td>' + brdEur(r.fatt) + '</td><td>' + brdEur(r.costo) + '</td><td class="' + (r.margine < 0 ? 'neg' : '') + '">' + brdEur(r.margine) + (r.pct != null ? '<small>' + r.pct.toFixed(0) + '%</small>' : '') + '</td><td>' + (r.min30 ? brdEur(r.min30) : (r.margine == null ? '—' : 'ok')) + '</td><td>' + brdEur(r.sito) + '</td></tr>';
+  }).join('');
+  body.innerHTML = kpi + '<div class="brd-tw"><table class="brd-t"><thead><tr><th>Articolo</th><th>Pz</th><th>Retail</th><th>Prezzo Bradery</th><th>Ci fatturano</th><th>Costo</th><th>Margine/pz</th><th>Prezzo per ≥30 €</th><th>Sito TLuxy</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="dac-empty" style="padding:8px 14px">Rosso = in perdita · giallo = sotto 30 € a pezzo · spedizione esclusa. Ordinati dal margine più basso.</div>';
+  MKP_N.brd = t.perdita; aggiornaBadgeMkp();
+}
+function caricaBradery() { fetch('/api/bradery-evento').then(function (r) { return r.json(); }).then(function (d) { if (d.success) brdRender(d); else document.getElementById('brd-body').innerHTML = '<div class="dac-empty">' + (d.error || 'Errore') + '</div>'; }).catch(function () {}); }
+async function brdCarica(inp) {
+  var f = inp.files && inp.files[0]; if (!f) return; var body = document.getElementById('brd-body');
+  body.innerHTML = '<div class="dac-empty">Leggo il file…</div>';
+  try {
+    await loadSheetJS();
+    var wb = XLSX.read(await f.arrayBuffer(), { type: 'array' }); var ws = wb.Sheets[wb.SheetNames[0]];
+    var raw = XLSX.utils.sheet_to_json(ws, { defval: '' });
+    var norm = function (h) { return String(h || '').toLowerCase().replace(/[^a-z0-9%]/g, ''); };
+    var pick = function (row, names) { var ks = Object.keys(row); for (var i = 0; i < names.length; i++) { for (var j = 0; j < ks.length; j++) if (norm(ks[j]) === names[i]) return row[ks[j]]; } return ''; };
+    var righe = raw.map(function (row) { return { sku: pick(row, ['sku']), brand: pick(row, ['brand']), titolo: pick(row, ['producttitle', 'title', 'titolo']), taglia: pick(row, ['size', 'taglia']), retail: pick(row, ['compareatprice', 'retail']), prezzo: pick(row, ['productprice', 'price', 'prezzo']), fatt: pick(row, ['tradeluxitaliainvoicedprice', 'invoicedprice', 'fatturato']), qty: pick(row, ['inventoryquantity', 'quantity', 'qty']) }; }).filter(function (r) { return String(r.sku).trim(); });
+    if (!righe.length) throw new Error('Non trovo la colonna SKU nel file');
+    if (!righe.some(function (r) { return +r.fatt > 0; })) throw new Error('Non trovo la colonna “Trade Lux Italia Invoiced Price”');
+    body.innerHTML = '<div class="dac-empty">Calcolo i margini di ' + righe.length + ' articoli…</div>';
+    var r = await fetch('/api/bradery-evento', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: f.name.replace(/[.][^.]+$/, ''), righe: righe }) });
+    var d = await r.json(); if (!d.success) throw new Error(d.error || 'Errore'); brdRender(d);
+  } catch (e) { body.innerHTML = '<div class="dac-empty">' + e.message + '</div>'; }
+  inp.value = '';
+}
+var MKP_N = { dac: 0, sdh: 0, brd: 0 };
+function aggiornaBadgeMkp() { var b = document.getElementById('mkp-badge'); if (!b) return; var n = MKP_N.dac + MKP_N.sdh + (MKP_N.brd || 0); b.textContent = n; b.hidden = !n; }
 // v5.88: spedizione Duomo → TLuxy (etichetta DHL unica)
 var SDH = { d: null, collo: null };
 var SDH_PRESET = [{ nome: 'Scatola scarpe', l: 36, w: 25, h: 16 }, { nome: 'Box standard', l: 40, w: 40, h: 30 }, { nome: 'Box grande', l: 60, w: 40, h: 40 }];
@@ -5610,6 +5672,7 @@ function initRangePickers() {
 }
 document.addEventListener('DOMContentLoaded', () => {
   try { caricaDaConfermare(); setInterval(caricaDaConfermare, 5 * 60 * 1000); } catch (e) {}
+  try { caricaBradery(); } catch (e) {}
   try { caricaSpedizioneDuomo(); setInterval(caricaSpedizioneDuomo, 5 * 60 * 1000); if (location.hash === '#spedizione-duomo' || location.hash === '#mkp') setTimeout(function () { showTab('mkp'); var el = document.getElementById(location.hash === '#mkp' ? 'mkp-tab' : 'spedizione-duomo'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }, 800); } catch (e) {}
   loadMarketplaces();
   // v5.46: i campi data partono da oggi (data locale, non UTC), così il calendario si apre sul mese corrente
@@ -6212,6 +6275,10 @@ export default async function handler(req, res) {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
       try { const trk = await controllaTrackingDuomo(true).catch(e => ({ errore: e.message })); const tagnum = await tagNumeriRecenti(4).catch(e => ({ errore: e.message })); return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()), trk, tagnum }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
     }
+    if (req.method === 'POST' && path === '/api/bradery-evento-cron') {
+      if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
+      const b = await readJsonBody(req); const r = await braderyEvento({ ...b, da: 'Claude' }); return res.json({ ok: true, tot: r.tot });
+    }
     if (req.method === 'GET' && path === '/api/atelier-diag') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
       if (query.get('offerte')) { const kv = async (cmd) => (await (await fetch(KV_REST_API_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + KV_REST_API_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) })).json()).result; let cur = '0', keys = []; do { const r = await kv(['SCAN', cur, 'MATCH', 'pa:offer:*', 'COUNT', '500']); cur = r[0]; keys = keys.concat(r[1]); } while (cur !== '0' && keys.length < 2000); const out = []; for (const k of keys) { try { const o = JSON.parse(await kv(['GET', k])); out.push({ email: o.email, title: o.title, nuovo: o.nuovo, prezzo: o.prezzo, creata: o.creata, scade: o.scade, email_inviata: o.email_inviata, email_errore: o.email_errore, code: o.code }); } catch (_) {} } out.sort((a, b) => String(b.creata).localeCompare(String(a.creata))); return res.json(out.slice(0, 15)); }
@@ -6524,6 +6591,12 @@ export default async function handler(req, res) {
       catch (e) { return res.json({ success: false, error: e.message }); }
     }
 
+    if (path === '/api/bradery-evento') {
+      try {
+        if (req.method === 'POST') { const b = await readJsonBody(req); const u = getAuthenticatedUser(req); if (!Array.isArray(b.righe) || !b.righe.length) return res.json({ success: false, error: 'Nessuna riga nel file' }); return res.json({ success: true, ...(await braderyEvento({ ...b, da: u?.email || '' })) }); }
+        return res.json({ success: true, ...(await braderyEvento(null)) });
+      } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
+    }
     // v5.69: tag ATELIER READY sugli ordini Mantova Moda → Atelier/Zucchetti prende in carico l'ordine
     if (req.method === 'POST' && path === '/api/ordine-atelier-ready') {
       const b = await readJsonBody(req);
