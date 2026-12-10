@@ -537,7 +537,8 @@ async function costiPerSku(skus) {
 }
 async function braderyEvento(nuovo) {
   let ev = null;
-  if (nuovo) { ev = { nome: String(nuovo.nome || 'Evento Bradery').slice(0, 120), caricato: new Date().toISOString(), da: String(nuovo.da || '').slice(0, 80), righe: (nuovo.righe || []).slice(0, 3000).map(r => ({ sku: String(r.sku || '').trim(), brand: String(r.brand || '').slice(0, 80), titolo: String(r.titolo || '').slice(0, 200), taglia: String(r.taglia || '').slice(0, 30), retail: +r.retail || 0, prezzo: +r.prezzo || 0, fatt: +r.fatt || 0, qty: parseInt(r.qty) || 0 })).filter(r => r.sku) }; await kvSetBody(BRADERY_KEY, JSON.stringify(ev)); }
+  if (nuovo && !nuovo.righe && (nuovo.dal || nuovo.al)) { try { ev = JSON.parse(await kvGet(BRADERY_KEY) || 'null'); } catch (_) {} if (ev) { if (/^\d{4}-\d{2}-\d{2}$/.test(nuovo.dal || '')) ev.dal = nuovo.dal; if (/^\d{4}-\d{2}-\d{2}$/.test(nuovo.al || '')) ev.al = nuovo.al; await kvSetBody(BRADERY_KEY, JSON.stringify(ev)); MEM_BRD.t = 0; } }
+  else if (nuovo) { ev = { nome: String(nuovo.nome || 'Evento Bradery').slice(0, 120), caricato: new Date().toISOString(), dal: /^\d{4}-\d{2}-\d{2}$/.test(nuovo.dal || '') ? nuovo.dal : '', al: /^\d{4}-\d{2}-\d{2}$/.test(nuovo.al || '') ? nuovo.al : '', da: String(nuovo.da || '').slice(0, 80), righe: (nuovo.righe || []).slice(0, 3000).map(r => ({ sku: String(r.sku || '').trim(), brand: String(r.brand || '').slice(0, 80), titolo: String(r.titolo || '').slice(0, 200), taglia: String(r.taglia || '').slice(0, 30), retail: +r.retail || 0, prezzo: +r.prezzo || 0, fatt: +r.fatt || 0, qty: parseInt(r.qty) || 0 })).filter(r => r.sku) }; await kvSetBody(BRADERY_KEY, JSON.stringify(ev)); MEM_BRD.t = 0; }
   else { try { ev = JSON.parse(await kvGet(BRADERY_KEY) || 'null'); } catch (_) {} }
   if (!ev) return { vuoto: true };
   const c = await costiPerSku([...new Set(ev.righe.map(r => r.sku))]);
@@ -548,7 +549,7 @@ async function braderyEvento(nuovo) {
     if (cs == null) senza++; else { fatt += r.fatt * r.qty; costo += cs * r.qty; pezzi += r.qty; if (m < 0) perdita++; else if (m < 30) bassi++; }
     return { ...r, costo: cs, margine: m, pct: m != null && r.fatt ? m / r.fatt * 100 : null, min30, sito: x.sito ?? null, stock: x.stock ?? null };
   }).sort((a, b) => (a.margine == null ? 1e9 : a.margine) - (b.margine == null ? 1e9 : b.margine));
-  return { nome: ev.nome, caricato: ev.caricato, da: ev.da, righe, tot: { articoli: righe.length, pezzi, fatt, costo, margine: fatt - costo, pct: fatt ? (fatt - costo) / fatt * 100 : 0, perdita, bassi, senza } };
+  return { nome: ev.nome, caricato: ev.caricato, da: ev.da, dal: ev.dal || '', al: ev.al || '', righe, tot: { articoli: righe.length, pezzi, fatt, costo, margine: fatt - costo, pct: fatt ? (fatt - costo) / fatt * 100 : 0, perdita, bassi, senza } };
 }
 // v5.80: riassortimento borse — venduti ultimi 45 gg (netto resi, tutti i canali, no DUO/MM) e ordine consigliato per i 45 gg successivi
 async function riassortimentoBorse(giorni = 45) {
@@ -2474,7 +2475,7 @@ function calcolaVenditeDuo(ordini, variantCosts) {
     items.forEach((item, idx) => {
       if (!isDuoSku(item.sku)) return;
       const q = parseInt(item.quantity) || 0; if (!q) return;
-      const mfP = chKey === 'MARK_FOYS' ? mfPrezzoRiga(item, ordine, variantCosts) : null;
+      const mfP = chKey === 'MARK_FOYS' ? mfPrezzoRiga(item, ordine, variantCosts) : (chKey === 'THE_BRADERY' && inEventoBradery(ordine) && MEM_BRD.map[String(item.sku || '').trim()] != null ? MEM_BRD.map[String(item.sku || '').trim()] : null);
       const lordo = mfP !== null ? mfP * q : lineeLordo[idx];
       const netto = mfP !== null ? lordo : (incassoNettoOrd !== null ? incassoNettoOrd * (lineeLordo[idx] / sommaLinee) : lordo / (1 + ivaPerc / 100));
       const cu = item.variant_id && variantCosts[item.variant_id] != null ? variantCosts[item.variant_id] : null;
@@ -2518,7 +2519,7 @@ function calcolaBestSellersModelli(ordini, variantCosts = {}) {
     }
     (ordine.line_items || []).forEach((item, idx) => {
       const q = parseInt(item.quantity) || 0; if (!q) return;
-      const mfP = chKey === 'MARK_FOYS' ? mfPrezzoRiga(item, ordine, variantCosts) : null;
+      const mfP = chKey === 'MARK_FOYS' ? mfPrezzoRiga(item, ordine, variantCosts) : (chKey === 'THE_BRADERY' && inEventoBradery(ordine) && MEM_BRD.map[String(item.sku || '').trim()] != null ? MEM_BRD.map[String(item.sku || '').trim()] : null);
       const lordo = mfP !== null ? mfP * q : toEurAmount(item.price_set, item.price, ordCurrency) * q;
       const netto = mfP !== null ? lordo : (incassoNettoOrd !== null ? incassoNettoOrd * (lineeLordo[idx] / sommaLinee) : lordo / (1 + ivaPerc / 100));
       const cu = item.variant_id && variantCosts[item.variant_id] != null ? variantCosts[item.variant_id] : null;
@@ -2600,6 +2601,7 @@ function mfPrezzoListino(item, dataOrdine) {
 }
 const MEM_MF_PRICE = new Map();
 async function caricaPrezziMarkFoy(ordini) {
+  try { await caricaEventoBradery(); } catch (e) {}
   const pids = new Set();
   ordini.forEach(o => { if (riconosciMarketplace(o).key === 'MARK_FOYS') (o.line_items || []).forEach(li => { if (li.product_id && !MEM_MF_PRICE.has(String(li.product_id))) pids.add(String(li.product_id)); }); });
   const ids = [...pids];
@@ -2640,6 +2642,42 @@ function calcolaMarkFoyOrdine(ordine, variantCosts = {}, duoUserCosts = {}) {
 }
 
 
+// v5.96: ordini Bradery dentro le date dell'evento caricato → incasso = prezzo che Bradery ci fattura (file evento), niente commissione standard
+let MEM_BRD = { t: 0, ev: null, map: null };
+async function caricaEventoBradery() {
+  if (Date.now() - MEM_BRD.t < 120000) return MEM_BRD;
+  let ev = null; try { ev = JSON.parse(await kvGet(BRADERY_KEY) || 'null'); } catch (_) {}
+  const map = {}; if (ev && ev.righe) ev.righe.forEach(r => { if (r.sku && r.fatt > 0) map[r.sku] = r.fatt; });
+  MEM_BRD = { t: Date.now(), ev, map }; return MEM_BRD;
+}
+function inEventoBradery(ordine) {
+  const ev = MEM_BRD.ev; if (!ev || !ev.dal || !ev.al || !ordine.created_at) return false;
+  const g = getRomeDateString(new Date(ordine.created_at)); return g >= ev.dal && g <= ev.al;
+}
+function calcolaBraderyEventoOrdine(ordine, variantCosts = {}, duoUserCosts = {}) {
+  if (!inEventoBradery(ordine)) return null;
+  const items = (ordine.line_items || []).filter(it => (parseInt(it.quantity) || 0) > 0);
+  if (!items.length || !items.every(it => MEM_BRD.map[String(it.sku || '').trim()] != null)) return null;
+  const resiPerRiga = {};
+  (ordine.refunds || []).forEach(r => (r.refund_line_items || []).forEach(rli => { resiPerRiga[rli.line_item_id] = (resiPerRiga[rli.line_item_id] || 0) + (parseInt(rli.quantity) || 0); }));
+  let incasso = 0, costo = 0; const mancanti = [], righe = [];
+  for (const item of items) {
+    const q = Math.max(0, (parseInt(item.quantity) || 0) - (resiPerRiga[item.id] || 0));
+    let cu = item.variant_id ? variantCosts[item.variant_id] : null;
+    if ((cu === null || cu === undefined) && isDuoSku(item.sku) && item.variant_id && duoUserCosts[item.variant_id] !== undefined) cu = duoUserCosts[item.variant_id];
+    if (cu === null || cu === undefined) { mancanti.push({ title: item.title, sku: item.sku || '', variant_id: item.variant_id, is_duo: isDuoSku(item.sku) }); continue; }
+    const prezzo = MEM_BRD.map[String(item.sku).trim()];
+    incasso += prezzo * q; costo += cu * q;
+    righe.push({ title: item.title, sku: item.sku || '', quantita: q, prezzo_mf: prezzo, costo_unit: cu, fonte: 'evento Bradery' });
+  }
+  return { incasso, costo, margine: incasso - costo, mancanti, fonti: { evento_bradery: righe.length }, righe, bradery_evento: true };
+}
+function calcoloPrezzoFisso(mp, ordine, variantCosts, duoUserCosts) {
+  if (mp.key === 'MARK_FOYS') return calcolaMarkFoyOrdine(ordine, variantCosts, duoUserCosts);
+  if (mp.key === 'THE_BRADERY') return calcolaBraderyEventoOrdine(ordine, variantCosts, duoUserCosts);
+  return null;
+}
+
 // ============ v5.30 NOTIFICA ORDINI DUOMO (webhook Shopify orders/create) ============
 const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
 const DUO_NOTIFY_EMAIL = process.env.DUO_NOTIFY_EMAIL || '';
@@ -2655,7 +2693,7 @@ async function margineOrdineSingolo(ordineRaw) {
   if (KV_ENABLED) { try { const dv = (ordine.line_items || []).filter(li => li.variant_id && isDuoSku(li.sku)).map(li => li.variant_id); if (dv.length) { const r = await kvMGet(dv.map(v => 'duo_user_cost_' + v)); dv.forEach(v => { const x = parseFloat(r['duo_user_cost_' + v]); if (!isNaN(x)) duoUserCosts[v] = x; }); } } catch (e) {} }
   await caricaPrezziMarkFoy([ordine]); await caricaCmpLoveTheSales([ordine]);
   const mp = riconosciMarketplace(ordine);
-  if (mp.key === 'MARK_FOYS') { const m = calcolaMarkFoyOrdine(ordine, variantCosts, duoUserCosts); return { mp: mp.config.nome, incasso: m.incasso, margine: m.margine, pct: m.incasso > 0 ? m.margine / m.incasso * 100 : 0, mancanti: m.mancanti.length }; }
+  const pfxN = calcoloPrezzoFisso(mp, ordine, variantCosts, duoUserCosts); if (pfxN) { const m = pfxN; return { mp: mp.config.nome, incasso: m.incasso, margine: m.margine, pct: m.incasso > 0 ? m.margine / m.incasso * 100 : 0, mancanti: m.mancanti.length }; }
   const { costo, errori } = calcolaCostoOrdine(ordine, variantCosts, duoUserCosts);
   const cur = getOrderCurrencyInfo(ordine);
   const lordo = cur.eurTotal;
@@ -3385,6 +3423,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .dac-m { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; } .dac-m.ok { color: var(--green-dark); } .dac-m.mid { color: #8B6914; } .dac-m.low { color: #B42318; } .dac-m.na { color: var(--gray-500); font-weight: 500; }
   .dac-empty { padding: 12px 14px; font-size: 0.78rem; color: var(--gray-500); }
   .tab-badge { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 4px; border-radius: 999px; background: #B42318; color: #fff; font-size: 0.66rem; font-weight: 600; line-height: 18px; text-align: center; vertical-align: 1px; } .tab-badge[hidden] { display: none; }
+  .brd-dt { display: flex; align-items: center; gap: 4px; margin-left: auto; margin-right: 8px; } .brd-dt input { font-size: 0.72rem; border: 1px solid var(--gray-300, #d8d0c0); border-radius: 8px; padding: 4px 6px; } .brd-dt span { font-size: 0.7rem; color: var(--gray-500); }
   .brd-up { font-size: 0.74rem; font-weight: 600; border: 1px solid var(--gray-300, #d8d0c0); border-radius: 999px; padding: 6px 12px; cursor: pointer; white-space: nowrap; } .brd-up:hover { background: var(--gray-50, #faf7f1); }
   .brd-kpi { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 12px; } .brd-kpi div { flex: 1 1 120px; background: var(--gray-50, #faf7f1); border-radius: 10px; padding: 8px 10px; } .brd-kpi small { display: block; font-size: 0.64rem; color: var(--gray-500); } .brd-kpi b { font-size: 0.95rem; }
   .brd-tw { max-height: 460px; overflow: auto; border-top: 1px solid var(--gray-200, #e8e2d6); } .brd-t { width: 100%; border-collapse: collapse; font-size: 0.74rem; } .brd-t th { position: sticky; top: 0; background: #fff; text-align: right; font-weight: 600; padding: 7px 8px; border-bottom: 1px solid var(--gray-200, #e8e2d6); white-space: nowrap; } .brd-t td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--gray-100, #f2ede4); white-space: nowrap; } .brd-t th:first-child, .brd-t td:first-child { text-align: left; white-space: normal; min-width: 180px; } .brd-t td small { display: block; color: var(--gray-500); font-size: 0.64rem; } .brd-neg { background: #fdecee; } .brd-low { background: #fff7e0; } .brd-t .neg { color: #b4232c; font-weight: 600; }
@@ -3676,7 +3715,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="section-header"><div><div class="section-title">MKP · Ordini e spedizioni</div><div class="section-subtitle">Duomo, Mantova Moda e spedizione DHL Duomo → TLuxy</div></div></div>
       <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
-      <div class="sdh" id="bradery-box"><div class="sdh-top"><div><b>🛍️ Evento Bradery · margine per articolo</b><small id="brd-sub">Carica il file articoli che manda Bradery (xlsx)</small></div><label class="brd-up">Carica file<input type="file" id="brd-file" accept=".xlsx,.xls,.csv" hidden onchange="brdCarica(this)"></label></div><div id="brd-body"><div class="dac-empty">Caricamento…</div></div></div>
+      <div class="sdh" id="bradery-box"><div class="sdh-top"><div><b>🛍️ Evento Bradery · margine per articolo</b><small id="brd-sub">Carica il file articoli che manda Bradery (xlsx)</small></div><div class="brd-dt"><input type="date" id="brd-dal" title="Inizio evento" onchange="brdDate()"><span>→</span><input type="date" id="brd-al" title="Fine evento" onchange="brdDate()"></div><label class="brd-up">Carica file<input type="file" id="brd-file" accept=".xlsx,.xls,.csv" hidden onchange="brdCarica(this)"></label></div><div id="brd-body"><div class="dac-empty">Caricamento…</div></div></div>
     </div>
   </div>
   <div id="bestsellers-tab" class="tab-content">
@@ -3997,7 +4036,7 @@ function brdRender(d) {
   var body = document.getElementById('brd-body'), sub = document.getElementById('brd-sub'); if (!body) return;
   if (!d || d.vuoto) { body.innerHTML = '<div class="dac-empty">Nessun evento caricato. Premi “Carica file” e scegli l’xlsx di Bradery.</div>'; MKP_N.brd = 0; aggiornaBadgeMkp(); return; }
   var esc = function (t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
-  var t = d.tot; sub.textContent = esc(d.nome) + ' · caricato il ' + new Date(d.caricato).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' · costi Shopify aggiornati ora';
+  var t = d.tot; var dd = document.getElementById('brd-dal'), da2 = document.getElementById('brd-al'); if (dd) dd.value = d.dal || ''; if (da2) da2.value = d.al || ''; sub.textContent = esc(d.nome) + (d.dal && d.al ? ' · evento dal ' + d.dal.split('-').reverse().slice(0, 2).join('/') + ' al ' + d.al.split('-').reverse().slice(0, 2).join('/') + ' (gli ordini Bradery di questi giorni usano questi prezzi nei margini)' : ' · ⚠️ imposta le date dell’evento') + ' · caricato il ' + new Date(d.caricato).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + ' · costi Shopify aggiornati ora';
   var kpi = '<div class="brd-kpi"><div><small>Articoli / pezzi</small><b>' + t.articoli + ' / ' + t.pezzi + '</b></div><div><small>Fatturato Bradery (tutto venduto)</small><b>' + brdEur(t.fatt) + '</b></div><div><small>Costo</small><b>' + brdEur(t.costo) + '</b></div><div><small>Margine</small><b>' + brdEur(t.margine) + ' · ' + t.pct.toFixed(1) + '%</b></div><div><small>In perdita / sotto 30 €</small><b' + (t.perdita ? ' class="neg"' : '') + '>' + t.perdita + ' / ' + t.bassi + '</b></div>' + (t.senza ? '<div><small>Senza costo su Shopify</small><b class="neg">' + t.senza + '</b></div>' : '') + '</div>';
   var rows = d.righe.map(function (r) {
     var cls = r.margine == null ? '' : (r.margine < 0 ? 'brd-neg' : (r.margine < 30 ? 'brd-low' : ''));
@@ -4006,6 +4045,7 @@ function brdRender(d) {
   body.innerHTML = kpi + '<div class="brd-tw"><table class="brd-t"><thead><tr><th>Articolo</th><th>Pz</th><th>Retail</th><th>Prezzo Bradery</th><th>Ci fatturano</th><th>Costo</th><th>Margine/pz</th><th>Prezzo per ≥30 €</th><th>Sito TLuxy</th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="dac-empty" style="padding:8px 14px">Rosso = in perdita · giallo = sotto 30 € a pezzo · spedizione esclusa. Ordinati dal margine più basso.</div>';
   MKP_N.brd = t.perdita; aggiornaBadgeMkp();
 }
+function brdDate() { var dal = document.getElementById('brd-dal').value, al = document.getElementById('brd-al').value; if (!dal || !al) return; fetch('/api/bradery-evento', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dal: dal, al: al }) }).then(function (r) { return r.json(); }).then(function (d) { if (d.success) brdRender(d); }).catch(function () {}); }
 function caricaBradery() { fetch('/api/bradery-evento').then(function (r) { return r.json(); }).then(function (d) { if (d.success) brdRender(d); else document.getElementById('brd-body').innerHTML = '<div class="dac-empty">' + (d.error || 'Errore') + '</div>'; }).catch(function () {}); }
 async function brdCarica(inp) {
   var f = inp.files && inp.files[0]; if (!f) return; var body = document.getElementById('brd-body');
@@ -4020,7 +4060,7 @@ async function brdCarica(inp) {
     if (!righe.length) throw new Error('Non trovo la colonna SKU nel file');
     if (!righe.some(function (r) { return +r.fatt > 0; })) throw new Error('Non trovo la colonna “Trade Lux Italia Invoiced Price”');
     body.innerHTML = '<div class="dac-empty">Calcolo i margini di ' + righe.length + ' articoli…</div>';
-    var r = await fetch('/api/bradery-evento', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: f.name.replace(/[.][^.]+$/, ''), righe: righe }) });
+    var r = await fetch('/api/bradery-evento', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nome: f.name.replace(/[.][^.]+$/, ''), righe: righe, dal: document.getElementById('brd-dal').value, al: document.getElementById('brd-al').value }) });
     var d = await r.json(); if (!d.success) throw new Error(d.error || 'Errore'); brdRender(d);
   } catch (e) { body.innerHTML = '<div class="dac-empty">' + e.message + '</div>'; }
   inp.value = '';
@@ -6593,7 +6633,7 @@ export default async function handler(req, res) {
 
     if (path === '/api/bradery-evento') {
       try {
-        if (req.method === 'POST') { const b = await readJsonBody(req); const u = getAuthenticatedUser(req); if (!Array.isArray(b.righe) || !b.righe.length) return res.json({ success: false, error: 'Nessuna riga nel file' }); return res.json({ success: true, ...(await braderyEvento({ ...b, da: u?.email || '' })) }); }
+        if (req.method === 'POST') { const b = await readJsonBody(req); const u = getAuthenticatedUser(req); if (!(b.dal || b.al) && (!Array.isArray(b.righe) || !b.righe.length)) return res.json({ success: false, error: 'Nessuna riga nel file' }); return res.json({ success: true, ...(await braderyEvento({ ...b, da: u?.email || '' })) }); }
         return res.json({ success: true, ...(await braderyEvento(null)) });
       } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
     }
@@ -6732,7 +6772,7 @@ export default async function handler(req, res) {
         const ordini_con_resi = []; // dettaglio resi per visualizzazione
         ordini.forEach(ordine => {
           const mp = riconosciMarketplace(ordine);
-          const mfCalc = mp.key === 'MARK_FOYS' ? calcolaMarkFoyOrdine(ordine, variantCosts, duoUserCosts) : null;
+          const mfCalc = calcoloPrezzoFisso(mp, ordine, variantCosts, duoUserCosts);
           const { costo: costo_merce, errori } = mfCalc ? { costo: mfCalc.costo, errori: mfCalc.mancanti } : calcolaCostoOrdine(ordine, variantCosts, duoUserCosts);
           const currencyInfo = getOrderCurrencyInfo(ordine);
           const refundInfo = getOrderRefundInfo(ordine);
@@ -7429,7 +7469,7 @@ export default async function handler(req, res) {
           const feesMP = prezzoDopoSconto * ((cfg.fee_principale || 0) / 100)
                        + prezzoDopoSconto * ((cfg.fee_secondaria || 0) / 100)
                        + prezzoDopoSconto * ((cfg.fee_accessoria || 0) / 100);
-          const nettoFromMP = mp.key === 'MARK_FOYS' ? calcolaMarkFoyOrdine(ordine, variantCosts, duoUserCosts).incasso : Math.max(0, prezzoDopoSconto - feesMP - (cfg.fee_fissa_trasporto === 'GLS' ? 15 : (cfg.fee_fissa_trasporto || 0)) - (cfg.fee_fissa_packaging || 0));
+          const pfx = calcoloPrezzoFisso(mp, ordine, variantCosts, duoUserCosts); const nettoFromMP = pfx ? pfx.incasso : Math.max(0, prezzoDopoSconto - feesMP - (cfg.fee_fissa_trasporto === 'GLS' ? 15 : (cfg.fee_fissa_trasporto || 0)) - (cfg.fee_fissa_packaging || 0));
           
           const pagamenti = calcolaPagamentiPrevisti(ordine.created_at, policy, nettoFromMP);
           if (pagamenti.length === 0) { ordiniSkipped++; return; }
