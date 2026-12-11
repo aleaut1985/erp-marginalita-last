@@ -1290,6 +1290,7 @@ function riconosciMarketplaceBase(ordine) {
   const custLastName = (ordine.customer?.last_name || '').toLowerCase();
   const custDefaultCompany = (ordine.customer?.default_address?.company || '').toLowerCase();
   if (
+    /(^|,\s*)giglio(_auto)?(\s*,|$)/.test(tags) ||
     shipCompany.includes('giglio') ||
     billCompany.includes('giglio') ||
     custDefaultCompany.includes('giglio') ||
