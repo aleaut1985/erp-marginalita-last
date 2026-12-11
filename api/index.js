@@ -3705,11 +3705,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="alerts-meta" style="margin:-6px 0 14px">Fuso orario Europa/Roma. Costo merce letto da Shopify; gli ordini senza "Cost per item" sono segnalati qui sopra.</div>
       <div class="breakdown-section">
         <div class="breakdown-title">Breakdown per Marketplace</div>
-        <div class="breakdown-sub">Clicca su un marketplace per vedere il dettaglio di tutti gli ordini</div>
+        <div class="breakdown-sub">Valori al netto dei resi: gli ordini rimborsati del tutto non sono contati, quelli rimborsati in parte sono ridotti. Clicca su un marketplace per vedere il dettaglio di tutti gli ordini.</div>
         <div class="breakdown-table-wrap">
           <table class="breakdown-table">
-            <thead><tr><th>Marketplace</th><th class="num">Ordini</th><th class="num">Fatturato</th><th class="num">IVA</th><th class="num">Costo Merce</th><th class="num">Margine Netto</th><th class="num">Margine %</th></tr></thead>
-            <tbody id="breakdown-body"><tr><td colspan="7" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Caricamento breakdown...</td></tr></tbody>
+            <thead><tr><th>Marketplace</th><th class="num">Ordini</th><th class="num">Fatturato</th><th class="num">IVA</th><th class="num">Costo Merce</th><th class="num" title="Commissioni marketplace, costi di pagamento, spedizione e imballo">Commissioni</th><th class="num">Margine Netto</th><th class="num">Margine %</th><th class="num" title="Ordini rimborsati (del tutto o in parte) e importo rimborsato. Fatturato e margini sono già al netto dei resi.">Resi</th></tr></thead>
+            <tbody id="breakdown-body"><tr><td colspan="9" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Caricamento breakdown...</td></tr></tbody>
             <tfoot id="breakdown-foot"></tfoot>
           </table>
         </div>
@@ -4212,18 +4212,18 @@ function focusOrdineDaNotifica() {
 
 function renderBreakdown(breakdown) {
   const body = document.getElementById('breakdown-body'); const foot = document.getElementById('breakdown-foot');
-  if (!breakdown || Object.keys(breakdown).length === 0) { body.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Nessun ordine.</td></tr>'; foot.innerHTML = ''; return; }
+  if (!breakdown || Object.keys(breakdown).length === 0) { body.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Nessun ordine.</td></tr>'; foot.innerHTML = ''; return; }
   const arr = Object.entries(breakdown).map(([key, v]) => ({ key, ...v })); arr.sort((a, b) => b.fatturato - a.fatturato);
-  let totOrdini = 0, totFatt = 0, totIva = 0, totCosti = 0, totMargine = 0;
+  let totOrdini = 0, totFatt = 0, totIva = 0, totCosti = 0, totMargine = 0, totComm = 0, totResiN = 0, totResiE = 0;
   body.innerHTML = arr.map(r => {
-    totOrdini += r.ordini; totFatt += r.fatturato; totIva += (r.iva || 0); totCosti += (r.costo_merce || 0); totMargine += r.margine;
+    totOrdini += r.ordini; totFatt += r.fatturato; totIva += (r.iva || 0); totCosti += (r.costo_merce || 0); totMargine += r.margine; const comm = Math.max(0, r.fatturato - (r.iva || 0) - (r.costo_merce || 0) - r.margine); totComm += comm; totResiN += (r.resi_count || 0); totResiE += (r.resi_eur || 0); const resiTxt = r.resi_count ? r.resi_count + ' · €' + Math.round(r.resi_eur || 0).toLocaleString('it-IT') : '—';
     const marginePerc = r.fatturato > 0 ? (r.margine / r.fatturato * 100) : 0;
     const marginCls = r.margine >= 0 ? 'margin-pos' : 'margin-neg';
     const color = MP_COLORS[r.key] || '#8E8E8E';
     // Riga principale cliccabile + riga dettagli nascosta
-    const mainRow = '<tr class="mp-row" data-mp-key="' + r.key + '" style="cursor:pointer"><td><span class="toggle-arrow" id="arrow-' + r.key + '">▶</span>&nbsp;<span class="mp-badge" style="background:' + color + ';color:' + mpTextColor(color) + '">' + r.nome + '</span></td><td class="num">' + r.ordini + '</td><td class="num">€' + Math.round(r.fatturato).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(r.iva || 0).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(r.costo_merce || 0).toLocaleString('it-IT') + '</td><td class="num ' + marginCls + '">€' + Math.round(r.margine).toLocaleString('it-IT') + '</td><td class="num ' + marginCls + '">' + marginePerc.toFixed(1) + '%</td></tr>';
+    const mainRow = '<tr class="mp-row" data-mp-key="' + r.key + '" style="cursor:pointer"><td><span class="toggle-arrow" id="arrow-' + r.key + '">▶</span>&nbsp;<span class="mp-badge" style="background:' + color + ';color:' + mpTextColor(color) + '">' + r.nome + '</span></td><td class="num">' + r.ordini + '</td><td class="num">€' + Math.round(r.fatturato).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(r.iva || 0).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(r.costo_merce || 0).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(comm).toLocaleString('it-IT') + '</td><td class="num ' + marginCls + '">€' + Math.round(r.margine).toLocaleString('it-IT') + '</td><td class="num ' + marginCls + '">' + marginePerc.toFixed(1) + '%</td><td class="num" style="color:var(--gray-500)" title="' + (r.resi_full || 0) + ' rimborsati del tutto, ' + ((r.resi_count || 0) - (r.resi_full || 0)) + ' in parte">' + resiTxt + '</td></tr>';
     // Dettaglio ordini (nascosto default)
-    const detailRow = '<tr class="mp-detail" id="detail-' + r.key + '" style="display:none;"><td colspan="7" style="padding:0; background:var(--cream);"><div style="padding:16px;"><table class="detail-table"><thead><tr><th>Ordine</th><th>Data</th><th>Paese</th><th>Articoli</th><th class="num">Fatturato</th><th class="num">IVA</th><th class="num">Costo</th><th class="num">Fees MP</th><th class="num">Margine €</th><th class="num">%</th></tr></thead><tbody>' + 
+    const detailRow = '<tr class="mp-detail" id="detail-' + r.key + '" style="display:none;"><td colspan="9" style="padding:0; background:var(--cream);"><div style="padding:16px;"><table class="detail-table"><thead><tr><th>Ordine</th><th>Data</th><th>Paese</th><th>Articoli</th><th class="num">Fatturato</th><th class="num">IVA</th><th class="num">Costo</th><th class="num">Fees MP</th><th class="num">Margine €</th><th class="num">%</th></tr></thead><tbody>' + 
       (r.dettaglio_ordini || []).map(o => {
         const dataFmt = o.created_at ? new Date(o.created_at).toLocaleDateString('it-IT', {day:'2-digit', month:'2-digit', year:'2-digit'}) : '—';
         const orderNumFmt = numTL(o);
@@ -4262,13 +4262,13 @@ function renderBreakdown(breakdown) {
     });
   });
   const totMargPerc = totFatt > 0 ? (totMargine / totFatt * 100) : 0;
-  foot.innerHTML = '<tr><td>TOTALE</td><td class="num">' + totOrdini + '</td><td class="num">€' + Math.round(totFatt).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totIva).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totCosti).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totMargine).toLocaleString('it-IT') + '</td><td class="num">' + totMargPerc.toFixed(1) + '%</td></tr>';
+  foot.innerHTML = '<tr><td>TOTALE</td><td class="num">' + totOrdini + '</td><td class="num">€' + Math.round(totFatt).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totIva).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totCosti).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totComm).toLocaleString('it-IT') + '</td><td class="num">€' + Math.round(totMargine).toLocaleString('it-IT') + '</td><td class="num">' + totMargPerc.toFixed(1) + '%</td><td class="num">' + (totResiN ? totResiN + ' · €' + Math.round(totResiE).toLocaleString('it-IT') : '—') + '</td></tr>';
 }
 
 async function fetchAnalytics(url) {
   ['lordo','iva','costi','netto','margine'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = '...'; }); var msub = document.getElementById('margine-sub'); if (msub) msub.textContent = '…';
   document.getElementById('ordini-count').textContent = 'Caricamento (leggo costi reali)...';
-  document.getElementById('breakdown-body').innerHTML = '<tr><td colspan="7" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Caricamento...</td></tr>';
+  document.getElementById('breakdown-body').innerHTML = '<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--gray-500); font-style:italic;">Caricamento...</td></tr>';
   document.getElementById('breakdown-foot').innerHTML = ''; document.getElementById('errors-panel').innerHTML = ''; var loBox = document.getElementById('last-orders'); if (loBox) loBox.hidden = true;
   try {
     const data = await fetchNoCache(url);
@@ -4299,7 +4299,7 @@ async function fetchAnalytics(url) {
   } catch(e) { console.error(e); }
   ['lordo','iva','costi','netto','margine'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = '—'; });
   document.getElementById('ordini-count').textContent = 'Errore caricamento';
-  document.getElementById('breakdown-body').innerHTML = '<tr><td colspan="7" style="text-align:center; padding:30px; color:var(--red);">Errore.</td></tr>';
+  document.getElementById('breakdown-body').innerHTML = '<tr><td colspan="9" style="text-align:center; padding:30px; color:var(--red);">Errore.</td></tr>';
   return false;
 }
 
@@ -6845,6 +6845,8 @@ export default async function handler(req, res) {
               quantita_rimborsata: refundInfo.refundedQuantity,
               quantita_totale: refundInfo.totalQuantity
             });
+            if (!breakdown_marketplace[mp.key]) breakdown_marketplace[mp.key] = { nome: mp.config.nome, ordini: 0, fatturato: 0, iva: 0, costo_merce: 0, margine: 0, resi_count: 0, resi_eur: 0, resi_full: 0, dettaglio_ordini: [] };
+            breakdown_marketplace[mp.key].resi_count += 1; breakdown_marketplace[mp.key].resi_full = (breakdown_marketplace[mp.key].resi_full || 0) + 1; breakdown_marketplace[mp.key].resi_eur += refundInfo.totalRefundedEur;
             return; // skip aggiunta breakdown
           }
           
