@@ -2831,17 +2831,25 @@ async function giglioVariante(barcode) {
 function giglioDataIt(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString('it-IT', { timeZone: 'Europe/Rome', day: '2-digit', month: '2-digit', year: 'numeric' }); }
 function giglioSkuCorto(sku) { const m = String(sku || '').match(/(\d{4,5})\s+T_/); return m ? m[1] : String(sku || ''); }
 
+// v5.97: ordine creato direttamente con orderCreate (l'app ERP ha write_orders ma non write_draft_orders)
+async function shopifyGraphQLv(versione, query, variables = {}) {
+  const token = await getShopifyAccessToken();
+  const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/${versione}/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query, variables }) });
+  if (!r.ok) throw new Error(`Shopify GraphQL HTTP ${r.status}`);
+  const j = await r.json();
+  if (j.errors) throw new Error('Shopify GraphQL: ' + JSON.stringify(j.errors).slice(0, 300));
+  return j.data;
+}
 async function giglioCreaOrdine(o, v) {
   const note = `GIGLIO\n${o.c_order_id} - ${giglioSkuCorto(v.sku)}\n${giglioDataIt(o.data)}\nDDT\n(import automatico ERP · ordine Giglio ${o.ordine})`;
-  const c = await shopifyGraphQL(`mutation($input: DraftOrderInput!) { draftOrderCreate(input: $input) { draftOrder { id } userErrors { field message } } }`, {
-    input: { customerId: GIGLIO_CUSTOMER_GID, lineItems: [{ variantId: v.id, quantity: Math.max(1, parseInt(o.quantita) || 1) }], tags: [String(o.c_order_id), 'GIGLIO', 'GIGLIO_AUTO'], note }
+  const qta = Math.max(1, parseInt(o.quantita) || 1);
+  const d = await shopifyGraphQLv('2025-01', `mutation($order: OrderCreateOrderInput!, $options: OrderCreateOptionsInput) { orderCreate(order: $order, options: $options) { order { id name } userErrors { field message } } }`, {
+    order: { customer: { toAssociate: { id: GIGLIO_CUSTOMER_GID } }, currency: 'EUR', financialStatus: 'PAID', lineItems: [{ variantId: v.id, quantity: qta, priceSet: { shopMoney: { amount: String(v.price), currencyCode: 'EUR' } } }], tags: [String(o.c_order_id), 'GIGLIO', 'GIGLIO_AUTO'], note },
+    options: { inventoryBehaviour: 'DECREMENT_OBEYING_POLICY', sendReceipt: false, sendFulfillmentReceipt: false }
   });
-  const ue = c.draftOrderCreate?.userErrors || [];
-  if (ue.length || !c.draftOrderCreate?.draftOrder?.id) throw new Error('draftOrderCreate: ' + JSON.stringify(ue).slice(0, 200));
-  const k = await shopifyGraphQL(`mutation($id: ID!) { draftOrderComplete(id: $id, paymentPending: false) { draftOrder { order { id name } } userErrors { field message } } }`, { id: c.draftOrderCreate.draftOrder.id });
-  const ue2 = k.draftOrderComplete?.userErrors || [];
-  if (ue2.length) throw new Error('draftOrderComplete: ' + JSON.stringify(ue2).slice(0, 200));
-  return k.draftOrderComplete?.draftOrder?.order?.name || '(creato)';
+  const ue = d.orderCreate?.userErrors || [];
+  if (ue.length || !d.orderCreate?.order?.id) throw new Error('orderCreate: ' + JSON.stringify(ue).slice(0, 200));
+  return d.orderCreate.order.name;
 }
 async function giglioNotifica(titolo, testo, urgente) {
   if (!NTFY_TOPIC) return;
@@ -3715,6 +3723,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="section-header"><div><div class="section-title">MKP · Ordini e spedizioni</div><div class="section-subtitle">Duomo, Mantova Moda e spedizione DHL Duomo → TLuxy</div></div></div>
       <div class="dac" id="dac-box"><details class="dac-g" id="dac-duo"><summary><span class="dac-l">Ordini Duomo da spedire<small>senza tag XMAG READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g dac-ko" id="dac-duoko"><summary><span class="dac-l">Duomo non ordinati<small>tag DUO NOT ORDERED · articolo non disponibile</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details><details class="dac-g" id="dac-mm"><summary><span class="dac-l">Ordini Mantova Moda da spedire<small>senza tag ATELIER READY</small></span><span class="dac-n">…</span></summary><div class="dac-list"></div></details></div>
       <div class="sdh" id="spedizione-duomo"><div class="sdh-top"><div><b>📦 Spedizione Duomo → TLuxy</b><small id="sdh-sub">Un collo DHL con tutti i pezzi confermati (XMAG READY)</small></div><span class="sdh-n" id="sdh-n">…</span></div><div id="sdh-body"><div class="dac-empty">Caricamento…</div></div></div>
+      <div class="sdh" id="giglio-box"><div class="sdh-top"><div><b>🛒 Ordini Giglio → Shopify</b><small>Importa gli ordini Giglio in attesa (in automatico ogni mattina)</small></div><button type="button" class="brd-up" id="gg-btn" onclick="giglioImportaOra()">Importa ora</button></div><div id="gg-body"></div></div>
       <div class="sdh" id="bradery-box"><div class="sdh-top"><div><b>🛍️ Evento Bradery · margine per articolo</b><small id="brd-sub">Carica il file articoli che manda Bradery (xlsx)</small></div><div class="brd-dt"><input type="date" id="brd-dal" title="Inizio evento" onchange="brdDate()"><span>→</span><input type="date" id="brd-al" title="Fine evento" onchange="brdDate()"></div><label class="brd-up">Carica file<input type="file" id="brd-file" accept=".xlsx,.xls,.csv" hidden onchange="brdCarica(this)"></label></div><div id="brd-body"><div class="dac-empty">Caricamento…</div></div></div>
     </div>
   </div>
@@ -4030,6 +4039,17 @@ function loAtelierBtn(o, tipo) {
   var n = String(numTL(o)).replace(/[&<>"']/g, '');
   return pronto ? '<div class="lo-atl lo-atl-ok">✓ Inviato a ' + DEST + '</div>'
     : '<div class="lo-atl"><button type="button" class="lo-atl-btn" data-name="' + n + '" data-oid="' + String(o.oid || '').replace(/[^0-9]/g, '') + '" data-tipo="' + (isDuo ? 'duo' : 'mm') + '" onclick="loAtelierReady(this)">Invia a ' + DEST + ' (tag ' + TAGN + ')</button></div>';
+}
+function giglioImportaOra() {
+  var b = document.getElementById('gg-btn'), body = document.getElementById('gg-body'); b.disabled = true; b.textContent = 'Importo…'; body.innerHTML = '<div class="dac-empty">Leggo gli ordini su Giglio…</div>';
+  var esc = function (t) { return String(t == null ? '' : t).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var lista = function (tit, arr) { return arr && arr.length ? '<div class="dac-empty" style="padding:6px 14px"><b>' + tit + ' (' + arr.length + ')</b><br>' + arr.map(esc).join('<br>') + '</div>' : ''; };
+  fetch('/api/cron/giglio').then(function (r) { return r.json(); }).then(function (d) {
+    b.disabled = false; b.textContent = 'Importa ora';
+    if (!d.ok) { body.innerHTML = '<div class="dac-empty">Errore: ' + esc(d.error || '') + '</div>'; return; }
+    if (d.saltato) { body.innerHTML = '<div class="dac-empty">Import già fatto meno di 5 minuti fa: riprova tra poco.</div>'; return; }
+    body.innerHTML = '<div class="dac-empty" style="padding:8px 14px">In attesa su Giglio: ' + d.in_attesa + ' · già su Shopify: ' + d.gia_in_shopify + '</div>' + lista('✅ Importati', d.creati) + lista('⚠️ Senza giacenza (non importati)', d.no_stock) + lista('❓ Barcode non trovato', d.barcode_sconosciuti) + lista('❌ Errori', d.errori) + (!(d.creati || []).length && !(d.no_stock || []).length && !(d.errori || []).length && !(d.barcode_sconosciuti || []).length ? '<div class="dac-empty">Nessun ordine nuovo da importare.</div>' : '');
+  }).catch(function () { b.disabled = false; b.textContent = 'Riprova'; body.innerHTML = '<div class="dac-empty">Errore di rete</div>'; });
 }
 function brdEur(n) { return n == null ? '—' : '€' + Math.round(n).toLocaleString('it-IT'); }
 function brdRender(d) {
