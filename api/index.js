@@ -758,7 +758,7 @@ async function creaSpedizioneDuomo({ collo, origine }) {
       st.pezzi.forEach((p, i) => tq.push({ id: r.awb + '-' + i, ordine: p.ordine, sku: p.sku, tracking: wb, link: i === 0 ? link : '' }));
       await kvSetBody(DUOMO_TRACK_QUEUE, JSON.stringify(tq));
       if (DUOMO_SHEET_WEBAPP) { try { await fetch(DUOMO_SHEET_WEBAPP + (DUOMO_SHEET_WEBAPP.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(DUOMO_SHEET_TOKEN), { method: 'POST', redirect: 'follow' }); } catch (e) { console.log('[duomo-dhl webapp]', e.message); } }
-      if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Etichetta DHL Duomo creata', message: 'Lettera di vettura ' + r.awb + ' · ' + st.pezzi.length + ' pezzi · ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg', tags: ['package'], priority: 3, click: link }) }); } catch (_) {} }
+      if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT('altro'), title: '📦 Etichetta DHL Duomo creata', message: 'Lettera di vettura ' + r.awb + ' · ' + st.pezzi.length + ' pezzi · ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg', tags: ['package'], priority: 3, click: link }) }); } catch (_) {} }
     }
     return { ok: true, test, awb: r.awb, link, collo: c, pezzi: st.pezzi.length, ordini: rec.ordini };
   } finally { try { await kvSetEx(lock, 1, ''); } catch (_) {} }
@@ -767,7 +767,7 @@ async function avvisoSpedizioneDuomo() {
   const st = await pezziDuomoDaSpedire();
   if (!st.pezzi.length || !NTFY_TOPIC) return { pezzi: st.pezzi.length, avviso: false };
   const p = st.proposta;
-  await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: '📦 Spedizione Duomo da creare', message: st.pezzi.length + ' pezzi da ' + st.ordini.length + ' ordini. Collo proposto: ' + p.nome + ' ' + p.l + '×' + p.w + '×' + p.h + ' cm, ' + p.peso + ' kg. Tocca per controllare e creare l’etichetta.', tags: ['package'], priority: 4, click: ERP_PUBLIC_URL + '/#spedizione-duomo' }) });
+  await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT('altro'), title: '📦 Spedizione Duomo da creare', message: st.pezzi.length + ' pezzi da ' + st.ordini.length + ' ordini. Collo proposto: ' + p.nome + ' ' + p.l + '×' + p.w + '×' + p.h + ' cm, ' + p.peso + ' kg. Tocca per controllare e creare l’etichetta.', tags: ['package'], priority: 4, click: ERP_PUBLIC_URL + '/#spedizione-duomo' }) });
   return { pezzi: st.pezzi.length, avviso: true };
 }
 // v5.89: tracking DHL delle spedizioni Duomo → avviso quando DHL scansiona/ritira, è in consegna, consegna o ha un problema
@@ -799,7 +799,7 @@ async function controllaTrackingDuomo(forza) {
         if (ev.codice === 'OK') s.consegnato = true;
         try { let sq = []; try { sq = JSON.parse((await kvGet(DUOMO_STATO_QUEUE)) || '[]'); } catch (_) {} const gg = String(ev.data || '').split('-').reverse().slice(0, 2).join('/'); sq = sq.filter(x => x.awb !== s.awb); sq.push({ id: s.awb + '-' + Date.now(), awb: s.awb, sent: true, nota: 'DHL: ' + (ev.descr || ev.codice) + ' · ' + gg + ' ' + String(ev.ora || '').slice(0, 5) }); await kvSetBody(DUOMO_STATO_QUEUE, JSON.stringify(sq)); avvisaFoglio = true; } catch (_) {}
         const titolo = DHL_EVENTI_AVVISO[ev.codice] || (DHL_EVENTI_PROBLEMA.has(ev.codice) ? '⚠️ Problema spedizione DHL Duomo' : null);
-        if (titolo && NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: 'Lettera di vettura ' + s.awb + ' · ' + s.pezzi + ' pezzi (' + (s.ordini || []).join(', ') + ')\n' + s.ultimo, tags: ['package'], priority: DHL_EVENTI_PROBLEMA.has(ev.codice) ? 5 : 3, click: 'https://www.dhl.com/it-it/home/tracking/tracking-express.html?submit=1&tracking-id=' + s.awb }) }); } catch (_) {} }
+        if (titolo && NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT(DHL_EVENTI_PROBLEMA.has(ev.codice) ? 'errori' : 'altro'), title: titolo, message: 'Lettera di vettura ' + s.awb + ' · ' + s.pezzi + ' pezzi (' + (s.ordini || []).join(', ') + ')\n' + s.ultimo, tags: ['package'], priority: DHL_EVENTI_PROBLEMA.has(ev.codice) ? 5 : 3, click: 'https://www.dhl.com/it-it/home/tracking/tracking-express.html?submit=1&tracking-id=' + s.awb }) }); } catch (_) {} }
       }
       s.eventi_visti = [...visti].slice(-60);
       esiti.push({ awb: s.awb, eventi: t.eventi.length, ultimo: s.ultimo || null, errori: t.errori });
@@ -2681,6 +2681,8 @@ function calcoloPrezzoFisso(mp, ordine, variantCosts, duoUserCosts) {
 
 // ============ v5.30 NOTIFICA ORDINI DUOMO (webhook Shopify orders/create) ============
 const NTFY_TOPIC = process.env.NTFY_TOPIC || '';
+// v6.00: notifiche divise per canale ntfy. Ordini = canale base; errori, prezzi, altro = canale base + suffisso
+function ntfyT(cat) { return cat && cat !== 'ordini' ? NTFY_TOPIC + '-' + cat : NTFY_TOPIC; }
 const DUO_NOTIFY_EMAIL = process.env.DUO_NOTIFY_EMAIL || '';
 const ERP_PUBLIC_URL = process.env.ERP_PUBLIC_URL || 'https://erp-marginalita-last.vercel.app';
 const WEBHOOK_PATH = '/api/webhooks/orders-create';
@@ -2776,7 +2778,7 @@ async function gestisciDuoNotOrdered(ordine) {
   const mp = (() => { try { return riconosciMarketplace(ordine).config.nome; } catch (_) { return ordine.source_name || ''; } })();
   const titolo = '⚠️ DUOMO NON ORDINATO · ' + numTLuxy(ordine.name, ordine.order_number) + ' · ' + mp;
   const testo = 'Il Duomo non ha potuto ordinare (articolo non più disponibile):\n' + duo.map(li => '• ' + li.title + (li.variant_title ? ' (' + li.variant_title + ')' : '') + ' · ' + li.sku).join('\n') + '\nTotale ordine ' + eur(ordine.total_price) + '. Da gestire: cancellare l’ordine o trovare il pezzo.';
-  try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo, tags: ['warning'], priority: 5, click: ERP_PUBLIC_URL + '/' }) }); } catch (_) {}
+  try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT('errori'), title: titolo, message: testo, tags: ['warning'], priority: 5, click: ERP_PUBLIC_URL + '/' }) }); } catch (_) {}
   return 'notificato';
 }
 
@@ -2854,7 +2856,7 @@ async function giglioCreaOrdine(o, v) {
 }
 async function giglioNotifica(titolo, testo, urgente) {
   if (!NTFY_TOPIC) return;
-  try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo.slice(0, 3800), tags: [urgente ? 'warning' : 'package'], priority: urgente ? 4 : 3, click: ERP_PUBLIC_URL + '/#ordini' }) }); } catch (_) {}
+  try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT(urgente ? 'errori' : 'altro'), title: titolo, message: testo.slice(0, 3800), tags: [urgente ? 'warning' : 'package'], priority: urgente ? 4 : 3, click: ERP_PUBLIC_URL + '/#ordini' }) }); } catch (_) {}
 }
 
 async function giglioImporta({ dry = false } = {}) {
@@ -6245,7 +6247,7 @@ export default async function handler(req, res) {
         if (p && NTFY_TOPIC) {
           const titolo = `🔔 Avviso prezzo: ${p.brand} ${p.title}`.slice(0, 120);
           const testo = `${email.replace(/(^.).*(@.*$)/, '$1…$2')} vuole sapere se scende.\nPrezzo ${paEuro(p.prezzo)}` + (p.margine != null ? ` · margine ${paEuro(p.margine)}` : '') + (p.sconto_max_pct ? ` · sconto max ${p.sconto_max_pct}%` : '');
-          await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: NTFY_TOPIC, title: titolo, message: testo, tags: ['bell'], priority: 4, click: ERP_PUBLIC_URL + '/avvisi' }) });
+          await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT('prezzi'), title: titolo, message: testo, tags: ['bell'], priority: 4, click: ERP_PUBLIC_URL + '/avvisi' }) });
         }
       } catch (e) { console.log('[pa-segnala]', e.message); }
       return res.status(204).end();
@@ -6345,6 +6347,7 @@ export default async function handler(req, res) {
       if (query.get('offerte')) { const kv = async (cmd) => (await (await fetch(KV_REST_API_URL, { method: 'POST', headers: { 'Authorization': 'Bearer ' + KV_REST_API_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) })).json()).result; let cur = '0', keys = []; do { const r = await kv(['SCAN', cur, 'MATCH', 'pa:offer:*', 'COUNT', '500']); cur = r[0]; keys = keys.concat(r[1]); } while (cur !== '0' && keys.length < 2000); const out = []; for (const k of keys) { try { const o = JSON.parse(await kv(['GET', k])); out.push({ email: o.email, title: o.title, nuovo: o.nuovo, prezzo: o.prezzo, creata: o.creata, scade: o.scade, email_inviata: o.email_inviata, email_errore: o.email_errore, code: o.code }); } catch (_) {} } out.sort((a, b) => String(b.creata).localeCompare(String(a.creata))); return res.json(out.slice(0, 15)); }
       if (query.get('skucost')) { const list = String(query.get('skucost')).split(',').map(x => x.trim()).filter(Boolean).slice(0, 300); const out = []; for (let i = 0; i < list.length; i += 40) { const d = await shopifyGraphQL('query($q:String){ productVariants(first:100, query:$q){ nodes{ sku price compareAtPrice inventoryQuantity inventoryItem{ unitCost{ amount } } product{ status } } } }', { q: list.slice(i, i + 40).map(x => 'sku:"' + x.replace(/"/g, '') + '"').join(' OR ') }); out.push(...d.productVariants.nodes.map(v => ({ sku: v.sku, price: v.price, cmp: v.compareAtPrice, qty: v.inventoryQuantity, cost: v.inventoryItem?.unitCost?.amount ?? null, st: v.product?.status }))); } return res.json(out); }
       if (query.get('giglio403')) { const h = await giglioLogin(); const tok = h['giglio-auth-token']; const out = {}; const prova = async (n, hh, u) => { try { const r = await fetch(u || `${GIGLIO_API}/orders?status=waiting&page=1&boutique=${GIGLIO_BOUTIQUE}`, { headers: hh }); const t = await r.text(); out[n] = { http: r.status, server: r.headers.get('server'), cf: r.headers.get('cf-ray'), body: t.slice(0, 300) }; } catch (e) { out[n] = 'err ' + e.message; } }; await prova('attuale', h); await prova('bearer', { Authorization: 'Bearer ' + tok, Accept: 'application/json' }); await prova('entrambi', { ...h, Authorization: 'Bearer ' + tok }); await prova('senza_boutique', h, `${GIGLIO_API}/orders?status=waiting&page=1`); await prova('shipped', h, `${GIGLIO_API}/orders?status=shipped&page=1&boutique=${GIGLIO_BOUTIQUE}`); return res.json({ boutique: GIGLIO_BOUTIQUE, token_len: String(tok || '').length, out }); }
+      if (query.get('ntfytest')) { const out = {}; for (const [c, t] of [['errori', '⚠️ Canale ERRORI attivo'], ['prezzi', '🔔 Canale PREZZI attivo'], ['altro', '📦 Canale ALTRO attivo']]) { const r = await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT(c), title: t, message: 'Notifica di prova dell’ERP TLuxy: da ora questo tipo di avvisi arriva qui.', priority: 3 }) }); out[c] = r.status; } return res.json({ base: NTFY_TOPIC, out }); }
       if (query.get('tagnum')) return res.json(await tagNumeriRecenti(Number(query.get('tagnum')) || 3));
       if (query.get('prodcoll')) return res.json(await shopifyGraphQL('query($id:ID!){ product(id:$id){ title tags collections(first:30){ nodes{ handle title } } } }', { id: 'gid://shopify/Product/' + query.get('prodcoll') }));
       if (query.get('ordsc')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name createdAt sourceName totalDiscountsSet{ shopMoney{ amount } } discountApplications(first:5){ nodes{ __typename value{ ... on PricingPercentageValue{ percentage } } ... on AutomaticDiscountApplication{ title } ... on DiscountCodeApplication{ code } } } } } }', { q: query.get('ordsc') }));
