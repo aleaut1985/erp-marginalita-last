@@ -2072,6 +2072,20 @@ async function infoVariantiGraphQL(variantIds) {
   return out;
 }
 const MEM_VARIANT_COST = new Map(); // cache in memoria (istanza calda) — utile se il KV non risponde
+// v6.01: i costi in cache non scadono mai: per gli ordini recenti si rilegge il costo vivo da Shopify (i costi DUO/MM cambiano con gli import) e si aggiorna la cache
+const MEM_COSTO_FRESCO = new Map();
+async function rinfrescaCostiVarianti(vids) {
+  const ora = Date.now();
+  const da = [...new Set((vids || []).filter(Boolean).map(String))].filter(v => !(ora - (MEM_COSTO_FRESCO.get(v) || 0) < 15 * 60 * 1000)).slice(0, 400);
+  if (!da.length) return 0;
+  let cambiati = 0;
+  try {
+    const gq = await infoVariantiGraphQL(da); const vecchi = KV_ENABLED ? await kvMGet(da.map(v => 'variant_cost_' + v)) : {}; const nuovi = {};
+    da.forEach(v => { MEM_COSTO_FRESCO.set(v, ora); const info = gq[v]; if (!info || info.costo === null || info.costo === undefined) return; MEM_VARIANT_COST.set(v, info.costo); MEM_VARIANT_COST.set(Number(v), info.costo); if (parseFloat(vecchi['variant_cost_' + v]) !== info.costo) { nuovi['variant_cost_' + v] = String(info.costo); cambiati++; } });
+    if (KV_ENABLED && Object.keys(nuovi).length) await kvMSet(nuovi);
+  } catch (e) { console.log('[costi freschi]', e.message); }
+  return cambiati;
+}
 async function fetchVariantCosts(variantIds, orderProductIds = []) {
   const stats = { products_tentati: 0, products_ok: 0, products_falliti: [], variants_mappati: 0, inventory_tentati: 0, inventory_ok: 0, inventory_falliti: [], kv_hit: 0, kv_miss: 0, kv_new_saved: 0 };
   if (variantIds.length === 0) return { costs: {}, stats };
@@ -2691,6 +2705,7 @@ async function margineOrdineSingolo(ordineRaw) {
   const [ordine] = await processOrders([ordineRaw]);
   const vids = [], pids = [];
   (ordine.line_items || []).forEach(li => { if (li.variant_id) vids.push(li.variant_id); if (li.product_id) pids.push(li.product_id); });
+  await rinfrescaCostiVarianti(vids);
   const variantCosts = (await fetchVariantCosts(vids, pids)).costs;
   const duoUserCosts = {};
   if (KV_ENABLED) { try { const dv = (ordine.line_items || []).filter(li => li.variant_id && isDuoSku(li.sku)).map(li => li.variant_id); if (dv.length) { const r = await kvMGet(dv.map(v => 'duo_user_cost_' + v)); dv.forEach(v => { const x = parseFloat(r['duo_user_cost_' + v]); if (!isNaN(x)) duoUserCosts[v] = x; }); } } catch (e) {} }
@@ -6762,6 +6777,7 @@ export default async function handler(req, res) {
           if (item.variant_id) variantIds.add(item.variant_id);
           if (item.product_id) productIds.add(item.product_id);
         }));
+        { const limite = Date.now() - 3 * 86400000; const recenti = []; ordini.forEach(o => { if (new Date(o.created_at).getTime() >= limite) (o.line_items || []).forEach(it => { if (it.variant_id) recenti.push(it.variant_id); }); }); await rinfrescaCostiVarianti(recenti); }
         const fetchResult = await fetchVariantCosts([...variantIds], [...productIds]);
         const variantCosts = fetchResult.costs;
         const fetchStats = fetchResult.stats;
