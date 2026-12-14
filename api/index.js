@@ -2298,18 +2298,51 @@ function calcolaCostoOrdine(ordine, variantCosts, duoUserCosts = {}) {
   return { costo: costo_totale, errori };
 }
 
+// v6.03: costo di pagamento reale per gli ordini del sito, letto dalle transazioni Shopify (Shopify Payments: commissione carta + cambio valuta).
+// Per i metodi di cui Shopify non espone la commissione (PayPal, Klarna, Scalapay) si usa una stima configurabile; bonifico/manuale = 0.
+const PAY_FEE_STIMA = (() => { const d = { paypal: [0.029, 0.35], klarna: [0.0299, 0.35], scalapay: [0.03, 0], shopify_payments: [0.02, 0.25], manual: [0, 0] }; try { return { ...d, ...JSON.parse(process.env.PAY_FEE_STIMA || '{}') }; } catch (_) { return d; } })();
+const MEM_PAYFEE = new Map(); // orderId → { f: euro, reale: bool }
+function stimaFeePagamento(gateways, lordoEur) {
+  const g = (gateways || []).map(x => String(x || '').toLowerCase()); if (!g.length) return 0;
+  const k = g.find(x => x !== 'shopify_payments' && PAY_FEE_STIMA[x]) || g.find(x => PAY_FEE_STIMA[x]);
+  const r = k ? PAY_FEE_STIMA[k] : PAY_FEE_STIMA.shopify_payments;
+  return lordoEur > 0 ? lordoEur * r[0] + r[1] : 0;
+}
+async function caricaFeePagamento(ordini) {
+  const sito = (ordini || []).filter(o => { try { return o && o.id && riconosciMarketplace(o).key === 'TLUXY_SITE' && !MEM_PAYFEE.has(String(o.id)); } catch (_) { return false; } });
+  if (!sito.length) return;
+  try {
+    if (KV_ENABLED) { for (let i = 0; i < sito.length; i += 200) { const blocco = sito.slice(i, i + 200); const kv = await kvMGet(blocco.map(o => 'payfee_v1_' + o.id)); blocco.forEach(o => { const v = kv['payfee_v1_' + o.id]; if (v !== undefined && v !== null && !isNaN(parseFloat(v))) MEM_PAYFEE.set(String(o.id), { f: parseFloat(v), reale: true }); }); } }
+    const da = sito.filter(o => !MEM_PAYFEE.has(String(o.id))).slice(0, 600); const nuovi = {};
+    for (let i = 0; i < da.length; i += 50) {
+      const d = await shopifyGraphQLv('2025-01', 'query($ids:[ID!]!){ nodes(ids:$ids){ ... on Order { id paymentGatewayNames transactions(first:15){ kind status gateway amountSet{ shopMoney{ amount } presentmentMoney{ amount } } fees{ amount{ amount currencyCode } } } } } }', { ids: da.slice(i, i + 50).map(o => 'gid://shopify/Order/' + o.id) });
+      (d.nodes || []).forEach(n => {
+        if (!n || !n.id) return; const id = n.id.split('/').pop(); let fee = 0, trovate = false;
+        (n.transactions || []).forEach(t => { if (t.status !== 'SUCCESS' || !(t.kind === 'SALE' || t.kind === 'CAPTURE')) return; const sm = parseFloat(t.amountSet?.shopMoney?.amount) || 0, pm = parseFloat(t.amountSet?.presentmentMoney?.amount) || 0; (t.fees || []).forEach(f => { const a = parseFloat(f.amount?.amount) || 0; trovate = true; fee += f.amount?.currencyCode === 'EUR' ? a : (pm > 0 ? a * sm / pm : 0); }); });
+        if (trovate) { MEM_PAYFEE.set(id, { f: fee, reale: true }); nuovi['payfee_v1_' + id] = String(Math.round(fee * 100) / 100); }
+      });
+    }
+    if (KV_ENABLED && Object.keys(nuovi).length) await kvMSet(nuovi);
+  } catch (e) { console.log('[fee pagamento]', e.message); }
+}
+// Ritorna il costo di pagamento in euro per un ordine del sito (reale se disponibile, altrimenti stima per metodo); null per gli altri canali
+function feePagamentoOrdine(ordine, mpKey, lordoEur) {
+  if (mpKey !== 'TLUXY_SITE' || !ordine) return null;
+  const m = MEM_PAYFEE.get(String(ordine.id)); if (m) return m.f;
+  return stimaFeePagamento(ordine.payment_gateway_names, lordoEur);
+}
 function calcolaFeesShopify(prezzo_netto, mpKey) {
   if (mpKey !== 'TLUXY_SITE') return 0;
   return prezzo_netto * SHOPIFY_FEE_PERCENT + SHOPIFY_FEE_FIXED;
 }
 
-function calcolaMarginalita(prezzo_lordo, iva_scorporata, costo_merce, spedizione, mp, mpKey) {
+function calcolaMarginalita(prezzo_lordo, iva_scorporata, costo_merce, spedizione, mp, mpKey, feePag) {
   // v5.43: Balardi (iva_esente + prezzo_ordine_netto) → il prezzo dell'ordine Shopify è già l'incasso: niente IVA, niente sconto
   if (mp.iva_esente) iva_scorporata = 0;
   const prezzo_netto_iva = prezzo_lordo - iva_scorporata;
   // v6.02: sul sito il totale dell'ordine è già quello pagato dal cliente (codici sconto inclusi): nessuna riserva sconto aggiuntiva
   const prezzo_netto_marketplace = prezzo_netto_iva * (1 - ((mp.prezzo_ordine_netto || mpKey === 'TLUXY_SITE') ? 0 : mp.sconto_percentuale) / 100);
-  const fees_shopify = calcolaFeesShopify(prezzo_netto_marketplace, mpKey);
+  const fees_shopify = (feePag !== null && feePag !== undefined) ? feePag : calcolaFeesShopify(prezzo_netto_marketplace, mpKey);
   const fee_principale = prezzo_netto_marketplace * (mp.fee_principale / 100);
   const fee_secondaria = prezzo_netto_marketplace * ((mp.fee_secondaria || 0) / 100);
   const fee_accessoria = prezzo_netto_marketplace * ((mp.fee_accessoria || 0) / 100);
@@ -2485,7 +2518,7 @@ function calcolaVenditeDuo(ordini, variantCosts) {
       const tax = toEurAmount(ordine.total_tax_set, ordine.total_tax, curI.originalCurrency);
       const ivaO = chKey === 'POIZON' ? 22 : (chKey === 'REFLAUNT' ? 0 : ivaPerc);
       const ivaOrd = tax > 0 ? tax * (curI.eurTotal > 0 ? lordoOrd / curI.eurTotal : 1) : (lordoOrd - lordoOrd / (1 + ivaO / 100));
-      incassoNettoOrd = calcolaMarginalita(lordoOrd, ivaOrd, 0, sped, mp.config, chKey).margine_netto;
+      incassoNettoOrd = calcolaMarginalita(lordoOrd, ivaOrd, 0, sped, mp.config, chKey, feePagamentoOrdine(ordine, chKey, lordoOrd)).margine_netto;
     }
     const contati = new Set();
     items.forEach((item, idx) => {
@@ -2531,7 +2564,7 @@ function calcolaBestSellersModelli(ordini, variantCosts = {}) {
       const ivaO = chKey === 'POIZON' ? 22 : (chKey === 'REFLAUNT' ? 0 : ivaPerc);
       const tax = toEurAmount(ordine.total_tax_set, ordine.total_tax, curI.originalCurrency);
       const ivaOrd = tax > 0 ? tax * (curI.eurTotal > 0 ? lordoOrd / curI.eurTotal : 1) : (lordoOrd - lordoOrd / (1 + ivaO / 100));
-      incassoNettoOrd = calcolaMarginalita(lordoOrd, ivaOrd, 0, sped, mp.config, chKey).margine_netto;
+      incassoNettoOrd = calcolaMarginalita(lordoOrd, ivaOrd, 0, sped, mp.config, chKey, feePagamentoOrdine(ordine, chKey, lordoOrd)).margine_netto;
     }
     (ordine.line_items || []).forEach((item, idx) => {
       const q = parseInt(item.quantity) || 0; if (!q) return;
@@ -2618,6 +2651,7 @@ function mfPrezzoListino(item, dataOrdine) {
 const MEM_MF_PRICE = new Map();
 async function caricaPrezziMarkFoy(ordini) {
   try { await caricaEventoBradery(); } catch (e) {}
+  await caricaFeePagamento(ordini);
   const pids = new Set();
   ordini.forEach(o => { if (riconosciMarketplace(o).key === 'MARK_FOYS') (o.line_items || []).forEach(li => { if (li.product_id && !MEM_MF_PRICE.has(String(li.product_id))) pids.add(String(li.product_id)); }); });
   const ids = [...pids];
@@ -2721,7 +2755,7 @@ async function margineOrdineSingolo(ordineRaw) {
   const ivaPerc = mp.key === 'POIZON' ? 22 : (mp.key === 'REFLAUNT' ? 0 : getIvaPerPaese(country));
   const tax = toEurAmount(ordine.total_tax_set, ordine.total_tax, cur.originalCurrency);
   const iva = tax > 0 ? tax : (lordo - lordo / (1 + ivaPerc / 100));
-  const ris = calcolaMarginalita(lordo, iva, costo, sped, mp.config, mp.key);
+  const ris = calcolaMarginalita(lordo, iva, costo, sped, mp.config, mp.key, feePagamentoOrdine(ordine, mp.key, lordo));
   return { mp: mp.config.nome, incasso: lordo, margine: ris.margine_netto, pct: lordo > 0 ? ris.margine_netto / lordo * 100 : 0, mancanti: errori.length };
 }
 // v5.93: gli ordini marketplace (es. #miinto-…) ricevono come tag il nostro numero (es. 17836), così si trovano cercandolo in Shopify
@@ -6367,6 +6401,7 @@ export default async function handler(req, res) {
       if (query.get('ordraw')) { const token = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2024-01/orders.json?status=any&ids=${String(query.get('ordraw')).replace(/[^0-9]/g, '')}`, { headers: { 'X-Shopify-Access-Token': token } }); const o = ((await r.json()).orders || [])[0] || {}; return res.json({ name: o.name, total_price: o.total_price, subtotal: o.subtotal_price, total_tax: o.total_tax, taxes_included: o.taxes_included, total_discounts: o.total_discounts, currency: o.currency, shipping: (o.shipping_lines || []).map(x => x.price), country: o.shipping_address?.country_code, gateway: o.payment_gateway_names, lines: (o.line_items || []).map(l => ({ sku: l.sku, q: l.quantity, price: l.price, variant_id: l.variant_id })), refunds: (o.refunds || []).length }); }
       if (query.get('vcost')) { const v = String(query.get('vcost')).replace(/[^0-9]/g, ''); const kv = await kvGet('variant_cost_' + v); const live = await infoVariantiGraphQL([v]); if (query.get('fix') && live[v] && live[v].costo != null) { await kvSetBody('variant_cost_' + v, String(live[v].costo)); MEM_VARIANT_COST.set(v, live[v].costo); MEM_VARIANT_COST.set(Number(v), live[v].costo); } return res.json({ kv, live: live[v] || live }); }
       if (query.get('txfees')) { const d = await shopifyGraphQLv('2025-01', 'query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name sourceName paymentGatewayNames totalPriceSet{ shopMoney{ amount } } transactions(first:10){ kind status gateway formattedGateway amountSet{ shopMoney{ amount } } fees{ type rate rateName flatFee{ amount } amount{ amount currencyCode } taxAmount{ amount } } } } } }', { q: query.get('txfees') }); return res.json(d.orders.nodes.map(o => ({ n: o.name, src: o.sourceName, gw: o.paymentGatewayNames, tot: o.totalPriceSet.shopMoney.amount, tx: o.transactions.map(t => ({ k: t.kind, s: t.status, g: t.gateway, a: t.amountSet.shopMoney.amount, fees: t.fees })) }))); }
+      if (query.get('marg')) { const token = await getShopifyAccessToken(); const out = []; for (const id of String(query.get('marg')).split(',').slice(0, 8)) { const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2024-01/orders.json?status=any&ids=${id.replace(/[^0-9]/g, '')}`, { headers: { 'X-Shopify-Access-Token': token } }); const o = ((await r.json()).orders || [])[0]; if (!o) continue; const m = await margineOrdineSingolo(o); out.push({ n: o.name, gw: o.payment_gateway_names, tot: o.total_price, fee: MEM_PAYFEE.get(String(o.id)) || 'stima', m }); } return res.json(out); }
       if (query.get('tagnum')) return res.json(await tagNumeriRecenti(Number(query.get('tagnum')) || 3));
       if (query.get('prodcoll')) return res.json(await shopifyGraphQL('query($id:ID!){ product(id:$id){ title tags collections(first:30){ nodes{ handle title } } } }', { id: 'gid://shopify/Product/' + query.get('prodcoll') }));
       if (query.get('ordsc')) return res.json(await shopifyGraphQL('query($q:String){ orders(first:40, query:$q, sortKey:CREATED_AT, reverse:true){ nodes{ name createdAt sourceName totalDiscountsSet{ shopMoney{ amount } } discountApplications(first:5){ nodes{ __typename value{ ... on PricingPercentageValue{ percentage } } ... on AutomaticDiscountApplication{ title } ... on DiscountCodeApplication{ code } } } } } }', { q: query.get('ordsc') }));
@@ -6849,7 +6884,7 @@ export default async function handler(req, res) {
           
           const ris = mfCalc
             ? { prezzo_lordo_iva_inclusa: mfCalc.incasso, iva_scorporata: 0, prezzo_netto_iva: mfCalc.incasso, prezzo_netto_marketplace: mfCalc.incasso, fees_shopify: 0, fees_marketplace: 0, costo_merce: mfCalc.costo, spedizione: 0, costi_totali: mfCalc.costo, margine_netto: mfCalc.margine, margine_percentuale: mfCalc.incasso > 0 ? parseFloat((mfCalc.margine / mfCalc.incasso * 100).toFixed(2)) : 0 }
-            : calcolaMarginalita(prezzo_lordo, iva_scorporata, costo_merce_effettivo, spedizione, mp.config, mp.key);
+            : calcolaMarginalita(prezzo_lordo, iva_scorporata, costo_merce_effettivo, spedizione, mp.config, mp.key, feePagamentoOrdine(ordine, mp.key, prezzo_lordo));
           
           // Se reso totale → conta come 0 fatturato/margine (ma traccialo a parte)
           if (refundInfo.isFullRefund) {
