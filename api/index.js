@@ -2307,7 +2307,8 @@ function calcolaMarginalita(prezzo_lordo, iva_scorporata, costo_merce, spedizion
   // v5.43: Balardi (iva_esente + prezzo_ordine_netto) → il prezzo dell'ordine Shopify è già l'incasso: niente IVA, niente sconto
   if (mp.iva_esente) iva_scorporata = 0;
   const prezzo_netto_iva = prezzo_lordo - iva_scorporata;
-  const prezzo_netto_marketplace = prezzo_netto_iva * (1 - (mp.prezzo_ordine_netto ? 0 : mp.sconto_percentuale) / 100);
+  // v6.02: sul sito il totale dell'ordine è già quello pagato dal cliente (codici sconto inclusi): nessuna riserva sconto aggiuntiva
+  const prezzo_netto_marketplace = prezzo_netto_iva * (1 - ((mp.prezzo_ordine_netto || mpKey === 'TLUXY_SITE') ? 0 : mp.sconto_percentuale) / 100);
   const fees_shopify = calcolaFeesShopify(prezzo_netto_marketplace, mpKey);
   const fee_principale = prezzo_netto_marketplace * (mp.fee_principale / 100);
   const fee_secondaria = prezzo_netto_marketplace * ((mp.fee_secondaria || 0) / 100);
@@ -7511,7 +7512,7 @@ export default async function handler(req, res) {
           const country = ordine.shipping_address?.country_code || ordine.billing_address?.country_code;
           const ivaPerc = mp.key === 'POIZON' ? 22 : (mp.key === 'REFLAUNT' ? 0 : getIvaPerPaese(country));
           const prezzoNettoIva = cfg.iva_esente ? prezzoLordo : prezzoLordo / (1 + ivaPerc / 100);
-          const prezzoDopoSconto = prezzoNettoIva * (1 - (cfg.prezzo_ordine_netto ? 0 : (cfg.sconto_percentuale || 0)) / 100);
+          const prezzoDopoSconto = prezzoNettoIva * (1 - ((cfg.prezzo_ordine_netto || mp.key === 'TLUXY_SITE') ? 0 : (cfg.sconto_percentuale || 0)) / 100);
           const feesMP = prezzoDopoSconto * ((cfg.fee_principale || 0) / 100)
                        + prezzoDopoSconto * ((cfg.fee_secondaria || 0) / 100)
                        + prezzoDopoSconto * ((cfg.fee_accessoria || 0) / 100);
