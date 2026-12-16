@@ -6284,6 +6284,7 @@ export default async function handler(req, res) {
       const tok = String(req.headers['x-token'] || query.get('token') || '');
       if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).send('no');
       let t = ''; try { t = JSON.parse((await kvGet('forn_script_gs')) || '{}').testo || ''; } catch (_) {}
+      if (query.get('html') === '1') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.status(200).send('<!doctype html><meta charset="utf-8"><title>Script fogli</title><body>Invio dello script in corso…<script>var T=' + JSON.stringify(t).replace(/</g, '\\u003c') + ';if(window.opener){window.opener.postMessage({tluxyScript:T},"https://script.google.com");document.body.textContent="Script inviato, puoi chiudere questa scheda.";}else{document.body.textContent="Scheda aperta senza editor: niente da fare.";}</' + 'script>'); }
       res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.status(200).send(t);
     }
     // v6.05: lo script del foglio fornitore chiede l'etichetta del giorno per le righe "Sent" senza lettera di vettura
