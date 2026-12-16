@@ -857,6 +857,7 @@ async function controllaTrackingDuomo(forza) {
 }
 // v6.05: etichetta giornaliera per fornitore (Duomo, Mantova Moda) chiesta dallo script del foglio Google: una sola etichetta per le righe "Sent" senza lettera di vettura, sempre box piccolo
 const FORN_DHL_BOX = (() => { try { const b = JSON.parse(process.env.DHL_BOX_PICCOLO || 'null'); if (b && b.l > 0 && b.w > 0 && b.h > 0 && b.peso > 0) return b; } catch (_) {} return { nome: 'Box piccolo', l: 40, w: 30, h: 20, peso: 3 }; })();
+const FORN_DHL_FINESTRA_MIN = Number(process.env.DHL_FINESTRA_MIN) > 0 ? Number(process.env.DHL_FINESTRA_MIN) : 125;
 const FORN_DHL = { DUOMO: { nome: 'DUOMO', mittente: DHL_MITTENTE }, MM: { nome: 'MANTOVA MODA', mittente: (() => { try { const m = JSON.parse(process.env.DHL_MITTENTE_MM || 'null'); return m && m.via && m.cap && m.citta && m.tel ? { azienda: m.azienda || 'MANTOVA MODA', persona: m.persona || m.azienda || 'MANTOVA MODA', via: m.via, citta: m.citta, cap: String(m.cap), tel: m.tel } : null; } catch (_) { return null; } })() } };
 function fornDhlChiaveRiga(forn, r) { return 'forn_dhl_r_' + forn + '_' + crypto.createHash('sha1').update(String(r.ordine || '').trim() + '|' + String(r.sku || '').trim()).digest('hex').slice(0, 20); }
 function fornDhlWaybill(awb) { return 'WAYBILL ' + String(awb).replace(/^(\d{2})(\d{4})(\d{4})$/, '$1 $2 $3'); }
@@ -872,7 +873,19 @@ async function creaEtichettaFornitore({ fornitore, righe, forza, ritiro, prova }
   const assegna = (awbPer) => rr.map((r, i) => { const a = gia[i] || awbPer; return a ? { riga: r.riga, ordine: r.ordine, sku: r.sku, awb: a, waybill: fornDhlWaybill(a), link: dhlLinkEtichetta(a) } : null; }).filter(Boolean);
   if (!nuove.length) return { ok: true, gia: true, test: !live, righe: assegna(null) };
   const giorno = dhlDataSpedizione(); const kGiorno = 'forn_dhl_g_' + forn + '_' + giorno;
-  if (live && !forza) { const fatta = await kvGet(kGiorno).catch(() => null); if (fatta) return { ok: false, gia_oggi: true, awb: fatta, errore: 'Etichetta di oggi già creata (' + fatta + '): le nuove righe partono con la spedizione di domani', righe: assegna(null) }; }
+  // v6.06: dopo l'etichetta del giorno c'è una finestra (2 ore) in cui le righe che diventano "Sent" entrano nella stessa spedizione, con la stessa lettera di vettura
+  if (live && !forza) {
+    let fatta = null; try { const v = await kvGet(kGiorno); if (v) { try { fatta = JSON.parse(v); } catch (_) { fatta = { awb: String(v), quando: 0 }; } if (fatta && typeof fatta !== 'object') fatta = { awb: String(fatta), quando: 0 }; } } catch (_) {}
+    if (fatta && fatta.awb) {
+      if (Date.now() - Number(fatta.quando || 0) <= FORN_DHL_FINESTRA_MIN * 60000) {
+        await Promise.all(nuove.map(x => kvSetEx(fornDhlChiaveRiga(forn, x), 365 * 86400, fatta.awb)));
+        try { let st = JSON.parse((await kvGet(DUOMO_DHL_STORICO)) || '[]'); const rec0 = st.find(x => String(x.awb) === String(fatta.awb)); if (rec0) { rec0.pezzi = (rec0.pezzi || 0) + nuove.length; rec0.ordini = [...new Set((rec0.ordini || []).concat(nuove.map(x => String(x.ordine).trim())))]; await kvSetBody(DUOMO_DHL_STORICO, JSON.stringify(st)); } } catch (_) {}
+        if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT('altro'), title: '📦 ' + F.nome + ': ' + nuove.length + ' righe aggiunte alla spedizione di oggi', message: 'Stessa lettera di vettura ' + fatta.awb + ' · ' + [...new Set(nuove.map(x => String(x.ordine).trim()))].join(', '), tags: ['package'], priority: 3, click: dhlLinkEtichetta(fatta.awb) }) }); } catch (_) {} }
+        return { ok: true, aggiunta: true, test: false, awb: fatta.awb, waybill: fornDhlWaybill(fatta.awb), link: dhlLinkEtichetta(fatta.awb), pezzi: nuove.length, righe: assegna(fatta.awb) };
+      }
+      return { ok: false, gia_oggi: true, awb: fatta.awb, errore: 'Etichetta di oggi già creata (' + fatta.awb + ') e finestra chiusa: le nuove righe partono con la spedizione di domani', righe: assegna(null) };
+    }
+  }
   const lock = 'forn_dhl_lock_' + forn;
   if (await kvGet(lock)) return { ok: false, errore: 'Una spedizione è già in creazione, riprova tra un minuto' };
   await kvSetEx(lock, 60, '1');
@@ -890,7 +903,7 @@ async function creaEtichettaFornitore({ fornitore, righe, forza, ritiro, prova }
     if (!prova) { storico.unshift(rec); await kvSetBody(DUOMO_DHL_STORICO, JSON.stringify(storico.slice(0, 60))); }
     if (!test) {
       await Promise.all(nuove.map(x => kvSetEx(fornDhlChiaveRiga(forn, x), 365 * 86400, r.awb)));
-      await kvSetEx(kGiorno, 3 * 86400, r.awb);
+      await kvSetEx(kGiorno, 3 * 86400, JSON.stringify({ awb: r.awb, quando: Date.now() }));
       if (NTFY_TOPIC) { try { await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: ntfyT(conRitiro ? 'altro' : 'errori'), title: '📦 Etichetta DHL ' + F.nome + ' creata' + (conRitiro ? '' : ' · RITIRO NON PRENOTATO'), message: 'Lettera di vettura ' + r.awb + ' · ' + nuove.length + ' pezzi (' + ordini.join(', ') + ') · ' + c.l + '×' + c.w + '×' + c.h + ' cm, ' + c.peso + ' kg' + (conRitiro ? '' : '\nDHL non ha accettato il ritiro: va prenotato a mano.'), tags: ['package'], priority: conRitiro ? 3 : 5, click: link }) }); } catch (_) {} }
     }
     return { ok: true, test, awb: r.awb, waybill: fornDhlWaybill(r.awb), link, collo: c, pezzi: nuove.length, ritiro: rec.ritiro, ritiro_errore: r.ritiro_errore || undefined, righe: test ? [] : assegna(r.awb) };
