@@ -6272,6 +6272,20 @@ export default async function handler(req, res) {
   try {
     // ============ WEBHOOK SHOPIFY (pubblico, verificato con HMAC) ============
     // v5.85: coda righe per il foglio DUOMO Orders (letta da Apps Script con token dedicato)
+    // v6.05: testo dello script dei fogli (per installarlo dall'editor Apps Script senza copia-incolla a mano)
+    if (path === '/api/fornitore-dhl/script') {
+      res.setHeader('Access-Control-Allow-Origin', 'https://script.google.com'); res.setHeader('Access-Control-Allow-Headers', 'x-token');
+      if (req.method === 'OPTIONS') return res.status(204).end();
+      if (req.method === 'POST') {
+        if (!(CRON_SECRET && (req.headers.authorization || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
+        let raw = ''; await new Promise((resolve, reject) => { req.on('data', c => raw += c); req.on('end', resolve); req.on('error', reject); });
+        await kvSetBody('forn_script_gs', JSON.stringify({ testo: raw })); return res.json({ ok: true, len: raw.length });
+      }
+      const tok = String(req.headers['x-token'] || query.get('token') || '');
+      if (!DUOMO_SHEET_TOKEN || tok !== DUOMO_SHEET_TOKEN) return res.status(401).send('no');
+      let t = ''; try { t = JSON.parse((await kvGet('forn_script_gs')) || '{}').testo || ''; } catch (_) {}
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8'); return res.status(200).send(t);
+    }
     // v6.05: lo script del foglio fornitore chiede l'etichetta del giorno per le righe "Sent" senza lettera di vettura
     if (req.method === 'POST' && path === '/api/fornitore-dhl/crea') {
       const tok = String(req.headers['x-token'] || query.get('token') || '');
