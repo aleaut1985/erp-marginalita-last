@@ -2012,12 +2012,21 @@ async function listinoAggiorna() {
   await kvSetEx(OPKEY, 86400, st.bulkOperationRunQuery.bulkOperation.id);
   return { stato: 'in_corso' };
 }
+// v6.11: regole di prezzo. D e M = ricarico % sul costo (merce dei fornitori); TOP = euro fissi sopra il costo per il lusso top di magazzino;
+// JQ = euro fissi sopra il costo per Jacquemus; T = ricarico % per gli altri brand di magazzino (se manca, quei prodotti restano fuori dal listino).
+const LISTINO_TOP = ['saint laurent', 'celine', 'prada', 'miu miu', 'bottega veneta', 'dior', 'loewe', 'fendi', 'gucci', 'balenciaga', 'givenchy', 'valentino', 'valentino garavani', "chloe'", 'chloé', 'chloe', 'burberry'];
+const LISTINO_STIMA_COSTO = 0.435; // costo stimato = retail − 56,5% (tra −55% e −58%), usato solo se su Shopify il costo manca
 function listinoRicarichi(testo) {
-  // "20" = stesso ricarico per tutto; "T:25,D:15,M:15" = per provenienza (T magazzino, D e M fornitori)
   const s = String(testo || '').trim(); if (!s) return null;
-  if (/^[0-9]+([.,][0-9]+)?$/.test(s)) { const x = parseFloat(s.replace(',', '.')); return { T: x, D: x, M: x }; }
-  const out = {}; s.split(',').forEach(p => { const m = p.trim().match(/^([TDM]):([0-9]+(?:[.][0-9]+)?)$/i); if (m) out[m[1].toUpperCase()] = parseFloat(m[2]); });
-  return out.T != null && out.D != null && out.M != null ? out : null;
+  const out = {}; s.split(',').forEach(p => { const m = p.trim().match(/^(TOP|JQ|T|D|M):([0-9]+(?:[.][0-9]+)?)$/i); if (m) out[m[1].toUpperCase()] = parseFloat(m[2]); });
+  return out.D != null && out.M != null ? out : null;
+}
+function listinoPrezzo(p, costo, ric) {
+  const b = String(p.b || '').trim().toLowerCase();
+  if (p.f === 'D' || p.f === 'M') return { b2b: Math.ceil(costo * (1 + ric[p.f] / 100)), regola: p.f };
+  if (b === 'jacquemus') return ric.JQ != null ? { b2b: Math.ceil(costo + ric.JQ), regola: 'JQ' } : null;
+  if (LISTINO_TOP.includes(b)) return ric.TOP != null ? { b2b: Math.ceil(costo + ric.TOP), regola: 'TOP' } : null;
+  return ric.T != null ? { b2b: Math.ceil(costo * (1 + ric.T / 100)), regola: 'T' } : null;
 }
 function listinoCodice(sku) { return String(sku || '').replace(/^(DUO|AMM)-/, '').replace(/( T_[^ ]+|-[^-|]+)$/, ''); }
 async function listinoDati(partner, admin, rParam) {
@@ -2029,22 +2038,25 @@ async function listinoDati(partner, admin, rParam) {
   const eta = Math.round((Date.now() - letto.meta.t) / 60000);
   const base = { success: true, pronto: true, aggiornato: letto.meta.t, vecchio: eta > LISTINO_VECCHIO_MIN, partner: LISTINO_PARTNER[partner].nome };
   if (!ric) return { ...base, senza_ricarico: true, righe: [], ricarico_salvato: null };
-  const righe = []; let senzaCosto = 0, sopraSito = 0;
+  const righe = []; let senzaCosto = 0, sopraSito = 0, senzaRegola = 0, stimati = 0; const perRegola = {};
   letto.prodotti.forEach(p => {
     const costi = p.v.map(x => x.k).filter(x => x > 0);
-    if (!costi.length) { senzaCosto++; return; }
-    const costo = Math.max.apply(null, costi);
-    const b2b = Math.ceil(costo * (1 + (ric[p.f] || 0) / 100));
     const sito = Math.min.apply(null, p.v.map(x => x.p).filter(x => x > 0).concat([Infinity]));
     const retail = Math.max.apply(null, p.v.map(x => x.r || x.p));
+    let costo = costi.length ? Math.max.apply(null, costi) : 0, stimato = false;
+    if (!costo && p.f === 'T' && retail > 0) { costo = Math.round(retail * LISTINO_STIMA_COSTO); stimato = true; }
+    if (!costo) { senzaCosto++; return; }
+    const pr = listinoPrezzo(p, costo, ric);
+    if (!pr) { senzaRegola++; return; }
+    const b2b = pr.b2b; perRegola[pr.regola] = (perRegola[pr.regola] || 0) + 1; if (stimato) stimati++;
     const sopra = isFinite(sito) && b2b > sito / 1.22; if (sopra) sopraSito++;
     const r = { h: p.h, n: p.n, b: p.b, y: p.y, i: p.i, c: p.v[0].c, cod: listinoCodice(p.v[0].s), v: p.v.map(x => ({ t: x.t, q: x.q, s: admin ? x.s : undefined })), retail: Math.round(retail), b2b };
-    if (admin) { r.costo = Math.round(costo * 100) / 100; r.f = p.f; r.sito = isFinite(sito) ? sito : 0; r.sopra = sopra; }
+    if (admin) { r.costo = Math.round(costo * 100) / 100; r.f = p.f; r.sito = isFinite(sito) ? sito : 0; r.sopra = sopra; r.reg = pr.regola; r.st = stimato; }
     righe.push(r);
   });
   righe.sort((a, b) => (a.b || '').localeCompare(b.b || '') || (a.n || '').localeCompare(b.n || ''));
   const out = { ...base, righe };
-  if (admin) { out.admin = true; out.ricarico = ric; out.ricarico_salvato = salvato; out.senza_costo = senzaCosto; out.sopra_sito = sopraSito; }
+  if (admin) { out.admin = true; out.ricarico = ric; out.ricarico_salvato = salvato; out.senza_costo = senzaCosto; out.sopra_sito = sopraSito; out.senza_regola = senzaRegola; out.costo_stimato = stimati; out.per_regola = perRegola; }
   return out;
 }
 const LISTINO_HTML = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
@@ -2097,13 +2109,15 @@ function aggiorna(){
 }
 function pannello(d){
   var el=document.getElementById('adm');el.hidden=false;
-  var ric=d.ricarico?('magazzino '+d.ricarico.T+'% · fornitore D '+d.ricarico.D+'% · fornitore M '+d.ricarico.M+'%'):'non impostato';
-  var sal=d.ricarico_salvato?('magazzino '+d.ricarico_salvato.T+'% · D '+d.ricarico_salvato.D+'% · M '+d.ricarico_salvato.M+'%'):'nessuno (il partner vede "in preparazione")';
+  var dici=function(x){return x?Object.keys(x).map(function(k){return k+':'+x[k]}).join(','):''};
+  var ric=d.ricarico?dici(d.ricarico):'non impostate';
+  var sal=d.ricarico_salvato?dici(d.ricarico_salvato):'nessuna (il partner vede "in preparazione")';
   el.innerHTML='<b class="warn">Vista interna (solo tu)</b> · in prova: '+esc(ric)+' · attivo per il partner: '+esc(sal)
-   +'<br>Ricarico da provare: <input id="rr" value="'+esc(R)+'" placeholder="20 oppure T:25,D:15,M:15"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
-   +'<br><span class="sm">'+(d.senza_costo||0)+' prodotti esclusi perché senza costo · '+(d.sopra_sito||0)+' prodotti con prezzo B2B più alto del prezzo sito senza IVA (segnati in rosso)</span>';
+   +'<br>Regole da provare: <input id="rr" style="width:260px" value="'+esc(R||dici(d.ricarico_salvato))+'" placeholder="D:10,M:15,TOP:150,JQ:100,T:25"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
+   +'<br><span class="sm">D e M = ricarico % fornitori · TOP = euro sopra il costo per il lusso top · JQ = euro sopra il costo Jacquemus · T = ricarico % altri brand di magazzino</span>'
+   +'<br><span class="sm">'+(d.senza_regola||0)+' prodotti fuori listino perché senza regola (altri brand di magazzino) · '+(d.senza_costo||0)+' senza costo · '+(d.costo_stimato||0)+' con costo stimato dal retail · '+(d.sopra_sito||0)+' con prezzo B2B più alto del prezzo sito senza IVA (in rosso)</span>';
   document.getElementById('prova').onclick=function(){var v=document.getElementById('rr').value.trim();location.href='/listino/'+P+'?k='+K+'&a='+A+(v?'&r='+encodeURIComponent(v):'')};
-  document.getElementById('salva').onclick=function(){var v=document.getElementById('rr').value.trim();if(!v)return;if(!confirm('Rendo attivo il ricarico '+v+' per il partner. Confermi?'))return;
+  document.getElementById('salva').onclick=function(){var v=document.getElementById('rr').value.trim();if(!v)return;if(!confirm('Rendo attive le regole '+v+' per il partner. Confermi?'))return;
     fetch('/api/listino/cfg?p='+P+'&a='+A+'&r='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(j){if(j.success){location.href='/listino/'+P+'?k='+K+'&a='+A}else{window.console.log(j)}})};
 }
 function filtri(righe){
@@ -6584,7 +6598,7 @@ export default async function handler(req, res) {
         }
         if (path === '/api/listino/cfg') {
           const ric = listinoRicarichi(query.get('r'));
-          if (!ric) return res.json({ success: false, error: 'Ricarico non valido: scrivi 20 oppure T:25,D:15,M:15' });
+          if (!ric) return res.json({ success: false, error: 'Regole non valide: scrivi ad esempio D:10,M:15,TOP:150,JQ:100' });
           await kvSetBody('listino:cfg:' + partner, JSON.stringify(ric));
           return res.json({ success: true, ricarico: ric });
         }
