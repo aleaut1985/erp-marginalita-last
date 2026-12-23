@@ -4500,10 +4500,12 @@ function caricaTraffico(qs) {
     var html = '<div class="t-kpi t-click" role="button" tabindex="0" onclick="toggleFonti()" onkeydown="if(event.key===&quot;Enter&quot;)toggleFonti()"><div class="ch-lab">Visite sito <span class="t-more">· da dove ›</span></div><div class="t-val">' + it(t.sessioni) + '</div><div class="t-sub">' + (n > 1 ? 'media ' + it(media) + ' al giorno' : 'sessioni tluxy.com') + '</div></div>'
       + '<div class="t-kpi"><div class="ch-lab">Conversione</div><div class="t-val">' + t.conversione.toFixed(2).replace('.', ',') + '%</div><div class="t-sub">' + it(t.checkout) + ' acquisti sul sito</div></div>';
     if (gg.length > 1) {
-      var max = Math.max.apply(null, gg.map(function (x) { return x.s; }).concat([1]));
+      // v6.08: l'altezza delle barre segue l'incassato del giorno (prima seguiva le visite)
+      var incG = function (x) { var v = INC_GIORNI[x.d]; return v ? v.inc : 0; };
+      var max = Math.max.apply(null, gg.map(incG).concat([1]));
       var fmt = function (d) { return d.slice(8, 10) + '/' + d.slice(5, 7); };
-      html += '<div class="t-bars" id="t-bars" onclick="toccaBarra(event)" aria-label="Visite giornaliere: tocca una barra per vedere il giorno">' + gg.map(function (x, i) { return '<span class="t-bar' + (i === gg.length - 1 ? ' last' : '') + '" style="height:' + Math.max(4, Math.round(x.s / max * 100)) + '%" title="' + fmt(x.d) + ': ' + it(x.s) + ' visite · conv. ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%"></span>'; }).join('') + '</div>'
-        + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>tocca una barra</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div><div class="t-day" id="t-day" hidden></div>';
+      html += '<div class="t-bars" id="t-bars" onclick="toccaBarra(event)" aria-label="Incassato per giorno: tocca una barra per vedere il giorno">' + gg.map(function (x, i) { return '<span class="t-bar' + (i === gg.length - 1 ? ' last' : '') + '" style="height:' + Math.max(4, Math.round(incG(x) / max * 100)) + '%" title="' + fmt(x.d) + ': incassato €' + it(incG(x)) + ' · ' + it(x.s) + ' visite · conv. ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%"></span>'; }).join('') + '</div>'
+        + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>incassato per giorno · tocca una barra</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div><div class="t-day" id="t-day" hidden></div>';
     }
     box.innerHTML = html + '<div class="t-src" id="t-src" hidden></div><div class="t-kpi t-nl" id="t-nl"><span class="ch-lab">Iscritti newsletter</span><span class="t-sub">carico…</span></div><div class="t-kpi t-nl" id="t-ads"><span class="ch-lab">Pubblicità</span><span class="t-sub">carico…</span></div>';
     TRAFFICO_QS = qs;
