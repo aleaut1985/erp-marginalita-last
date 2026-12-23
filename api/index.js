@@ -3534,6 +3534,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .traffic .t-bars { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: 3px; height: 54px; padding: 4px 2px 0; }
   .traffic .t-bar { flex: 1 1 0; min-width: 2px; background: #D9D3C7; border-radius: 3px 3px 0 0; position: relative; }
   .traffic .t-bar.last { background: var(--black); }
+  .traffic .t-bars { cursor: pointer; }
+  .traffic .t-bar.sel { background: #0F5A4A; }
+  .traffic .t-day { grid-column: 1 / -1; font-size: 0.82rem; line-height: 1.5; padding: 8px 10px; border: 1px solid var(--gray-200, #E5E0D6); border-radius: 10px; background: #fff; }
   .traffic .t-axis { grid-column: 1 / -1; display: flex; justify-content: space-between; font-size: 0.66rem; color: var(--gray-500); margin-top: -4px; }
   .traffic .t-kpi.t-click { cursor: pointer; } .traffic .t-kpi.t-click:hover { border-color: #CFC7B8; }
   .traffic .t-more { font-size: 0.7rem; color: var(--gray-500); margin-left: 4px; }
@@ -4445,6 +4448,7 @@ async function fetchAnalytics(url) {
       renderErrors(data.ordini_con_errori || []);
       renderForeignCurrency(data.ordini_valuta_estera || []);
       renderRefunds(data.resi || null);
+      INC_GIORNI = incassoPerGiorno(data.breakdown_marketplace);
       caricaTraffico(url.split('?')[1] || '');
       return true;
     }
@@ -4453,6 +4457,32 @@ async function fetchAnalytics(url) {
   document.getElementById('ordini-count').textContent = 'Errore caricamento';
   document.getElementById('breakdown-body').innerHTML = '<tr><td colspan="10" style="text-align:center; padding:30px; color:var(--red);">Errore.</td></tr>';
   return false;
+}
+
+// v6.07: toccando una barra del grafico si vede il giorno: incassato, ordini, margine, visite e conversione
+var INC_GIORNI = {}, TRAFFICO_GG = [];
+function incassoPerGiorno(breakdown) {
+  var out = {}, f = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit' });
+  Object.keys(breakdown || {}).forEach(function (k) {
+    (breakdown[k].dettaglio_ordini || []).forEach(function (o) {
+      if (!o.created_at) return;
+      var g = f.format(new Date(o.created_at));
+      if (!out[g]) out[g] = { inc: 0, mar: 0, n: 0 };
+      out[g].inc += Number(o.fatturato) || 0; out[g].mar += Number(o.margine_netto) || 0; out[g].n++;
+    });
+  });
+  return out;
+}
+function toccaBarra(ev) {
+  var box = document.getElementById('t-bars'), det = document.getElementById('t-day'); if (!box || !det || !TRAFFICO_GG.length) return;
+  var r = box.getBoundingClientRect(), i = Math.floor((ev.clientX - r.left) / r.width * TRAFFICO_GG.length);
+  i = Math.max(0, Math.min(TRAFFICO_GG.length - 1, i));
+  var x = TRAFFICO_GG[i], v = INC_GIORNI[x.d] || { inc: 0, mar: 0, n: 0 };
+  var it = function (n) { return Math.round(n).toLocaleString('it-IT'); };
+  Array.prototype.forEach.call(box.children, function (b, k) { b.classList.toggle('sel', k === i); });
+  det.hidden = false;
+  det.innerHTML = '<b>' + x.d.slice(8, 10) + '/' + x.d.slice(5, 7) + '</b> · incassato <b>€' + it(v.inc) + '</b> · ' + v.n + ' ordini · margine €' + it(v.mar)
+    + '<br>' + it(x.s) + ' visite · conversione ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%';
 }
 
 // v5.59: visite giornaliere e tasso di conversione del sito per il periodo scelto
@@ -4465,14 +4495,15 @@ function caricaTraffico(qs) {
       return;
     }
     var gg = t.giorni || [], n = gg.length || 1, media = Math.round(t.sessioni / n);
+    TRAFFICO_GG = gg;
     var it = function (v) { return Math.round(v).toLocaleString('it-IT'); };
     var html = '<div class="t-kpi t-click" role="button" tabindex="0" onclick="toggleFonti()" onkeydown="if(event.key===&quot;Enter&quot;)toggleFonti()"><div class="ch-lab">Visite sito <span class="t-more">· da dove ›</span></div><div class="t-val">' + it(t.sessioni) + '</div><div class="t-sub">' + (n > 1 ? 'media ' + it(media) + ' al giorno' : 'sessioni tluxy.com') + '</div></div>'
       + '<div class="t-kpi"><div class="ch-lab">Conversione</div><div class="t-val">' + t.conversione.toFixed(2).replace('.', ',') + '%</div><div class="t-sub">' + it(t.checkout) + ' acquisti sul sito</div></div>';
     if (gg.length > 1) {
       var max = Math.max.apply(null, gg.map(function (x) { return x.s; }).concat([1]));
       var fmt = function (d) { return d.slice(8, 10) + '/' + d.slice(5, 7); };
-      html += '<div class="t-bars" aria-label="Visite giornaliere">' + gg.map(function (x, i) { return '<span class="t-bar' + (i === gg.length - 1 ? ' last' : '') + '" style="height:' + Math.max(4, Math.round(x.s / max * 100)) + '%" title="' + fmt(x.d) + ': ' + it(x.s) + ' visite · conv. ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%"></span>'; }).join('') + '</div>'
-        + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div>';
+      html += '<div class="t-bars" id="t-bars" onclick="toccaBarra(event)" aria-label="Visite giornaliere: tocca una barra per vedere il giorno">' + gg.map(function (x, i) { return '<span class="t-bar' + (i === gg.length - 1 ? ' last' : '') + '" style="height:' + Math.max(4, Math.round(x.s / max * 100)) + '%" title="' + fmt(x.d) + ': ' + it(x.s) + ' visite · conv. ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%"></span>'; }).join('') + '</div>'
+        + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>tocca una barra</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div><div class="t-day" id="t-day" hidden></div>';
     }
     box.innerHTML = html + '<div class="t-src" id="t-src" hidden></div><div class="t-kpi t-nl" id="t-nl"><span class="ch-lab">Iscritti newsletter</span><span class="t-sub">carico…</span></div><div class="t-kpi t-nl" id="t-ads"><span class="ch-lab">Pubblicità</span><span class="t-sub">carico…</span></div>';
     TRAFFICO_QS = qs;
