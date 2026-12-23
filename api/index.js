@@ -2076,7 +2076,7 @@ td.n,th.n{text-align:right;white-space:nowrap}td img{width:54px;height:54px;obje
 .br{font-weight:600}.tt a{color:inherit;text-decoration:none}.tt a:hover{text-decoration:underline}.sm{color:#7A7467;font-size:.76rem}
 .tg{display:inline-block;margin:1px 3px 1px 0;padding:2px 6px;border:1px solid #E3DDCF;border-radius:6px;font-size:.74rem;white-space:nowrap}
 [hidden]{display:none!important}.b2b{font-weight:700;font-size:.98rem}.warn{color:#B3261E}.more{display:block;margin:16px auto;}
-@media(max-width:720px){th.h,td.h{display:none}th,td{padding:8px 6px}td img{width:44px;height:44px}}
+.rm{display:none}@media(max-width:720px){.rm{display:block}th.h,td.h{display:none}th,td{padding:8px 6px}td img{width:44px;height:44px}}
 </style></head><body>
 <header><h1>T.LUXY · LISTINO B2B</h1><p id="sub">Riservato · prezzi IVA esclusa</p></header>
 <div class="bar"><input type="search" id="q" placeholder="Cerca brand, modello, codice"><select id="fb"><option value="">Tutti i brand</option></select><select id="fc"><option value="">Tutte le categorie</option></select><button id="csv">Scarica Excel (CSV)</button></div>
@@ -2141,10 +2141,10 @@ function applica(){
 }
 function riga(r){
   var tg=r.v.map(function(x){return '<span class="tg">'+esc(x.t||'unica')+' · '+x.q+'</span>'}).join('');
-  var extra=DATI.admin?'<div class="sm">costo '+eur(r.costo)+' · sito '+eur(r.sito)+' · '+(r.f==='T'?'magazzino':'fornitore '+r.f)+'</div>':'';
+  var extra=DATI.admin?'<div class="sm">costo '+eur(r.costo)+' · retail '+eur(r.retail)+' · '+(r.f==='T'?'magazzino':'fornitore '+r.f)+'</div>':'';
   return '<tr><td>'+(r.i?'<img loading="lazy" src="'+esc(r.i)+'&width=120" alt="">':'')+'</td>'
    +'<td class="tt"><div class="br">'+esc(r.b)+'</div><a href="https://tluxy.com/products/'+esc(r.h)+'" target="_blank" rel="noopener">'+esc(r.n)+'</a><div class="sm">'+esc(r.cod)+'</div>'+extra+'</td>'
-   +'<td class="h">'+esc(r.c)+'</td><td>'+tg+'</td><td class="n h">'+eur(r.retail)+'</td><td class="n b2b'+(r.sopra?' warn':'')+'">'+eur(r.b2b)+'</td></tr>';
+   +'<td class="h">'+esc(r.c)+'</td><td>'+tg+'</td><td class="n h">'+eur(r.retail)+'</td><td class="n"><div class="b2b'+(r.sopra?' warn':'')+'">'+eur(r.b2b)+'</div><div class="sm rm">retail '+eur(r.retail)+'</div></td></tr>';
 }
 function altri(){
   var pezzo=VISTA.slice(MOSTRATI,MOSTRATI+PASSO);document.getElementById('tb').insertAdjacentHTML('beforeend',pezzo.map(riga).join(''));
