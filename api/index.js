@@ -1944,6 +1944,212 @@ if(!j.success){e.textContent=j.error||'Errore';return}const c=document.getElemen
 carica();
 </script></body></html>`;
 
+// ============ LISTINO B2B DINAMICO (v6.10) ============
+// Pagina con link privato per un partner B2B: prodotti attivi con giacenza, prezzo B2B = costo + ricarico (IVA esclusa).
+// I dati arrivano da Shopify con uno scarico in blocco, salvati in KV e rinfrescati quando la pagina li trova vecchi.
+const LISTINO_BULK_QUERY = `{ products(query: "status:active AND inventory_total:>0") { edges { node { id handle title vendor productType tags featuredImage { url } variants { edges { node { id sku price compareAtPrice inventoryQuantity selectedOptions { name value } inventoryItem { unitCost { amount } } } } } } } } }`;
+const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE' } };
+const LISTINO_VECCHIO_MIN = 120; // dopo quanti minuti la pagina chiede dati nuovi
+function listinoToken(partner, tipo) { return crypto.createHash('sha256').update('listino|' + partner + '|' + tipo + '|' + CRON_SECRET).digest('hex').slice(0, 24); }
+function listinoDaJsonl(jsonl) {
+  const prodotti = new Map();
+  for (const line of jsonl.split('\n')) {
+    if (!line.trim()) continue;
+    const o = JSON.parse(line);
+    if (o.__parentId) { const p = prodotti.get(o.__parentId); if (p) p.v.push(o); } else prodotti.set(o.id, { ...o, v: [] });
+  }
+  const out = [];
+  for (const p of prodotti.values()) {
+    const tags = p.tags || [];
+    const vv = p.v.filter(x => (x.inventoryQuantity || 0) > 0).map(x => {
+      const o = {}; (x.selectedOptions || []).forEach(s => { o[String(s.name).toLowerCase()] = s.value; });
+      const k = x.inventoryItem && x.inventoryItem.unitCost && x.inventoryItem.unitCost.amount != null ? parseFloat(x.inventoryItem.unitCost.amount) : 0;
+      return { s: x.sku || '', t: o.size || o.taglia || '', c: o.color || o.colore || '', q: x.inventoryQuantity, p: parseFloat(x.price) || 0, r: parseFloat(x.compareAtPrice) || 0, k: k || 0 };
+    });
+    if (!vv.length) continue;
+    const sku0 = vv[0].s;
+    const fonte = tags.includes('TLX_PRODUCT:DUO') || /^DUO-/.test(sku0) ? 'D' : tags.includes('TLX_PRODUCT:AMM') || /^AMM-/.test(sku0) ? 'M' : 'T';
+    out.push({ h: p.handle, n: p.title, b: p.vendor, y: p.productType, i: p.featuredImage && p.featuredImage.url || '', f: fonte, v: vv });
+  }
+  return out;
+}
+async function listinoSalva(prodotti) {
+  const N = 250, chunks = Math.ceil(prodotti.length / N);
+  for (let i = 0; i < chunks; i++) await kvSetBody('listino:b2b:c:' + i, JSON.stringify(prodotti.slice(i * N, (i + 1) * N)));
+  await kvSetBody('listino:b2b:meta', JSON.stringify({ t: Date.now(), n: prodotti.length, chunks }));
+}
+async function listinoLeggi() {
+  const m = await kvGet('listino:b2b:meta'); if (!m) return null;
+  const meta = JSON.parse(m); const prodotti = [];
+  for (let i = 0; i < meta.chunks; i += 10) {
+    const keys = []; for (let k = i; k < Math.min(meta.chunks, i + 10); k++) keys.push('listino:b2b:c:' + k);
+    const vals = await kvMGet(keys);
+    keys.forEach(k => { let v = vals[k]; if (!v) return; try { v = typeof v === 'string' ? JSON.parse(v) : v; prodotti.push(...v); } catch (e) {} });
+  }
+  return { meta, prodotti };
+}
+// Avanza di un passo lo scarico: avvia, aspetta oppure raccoglie il risultato
+async function listinoAggiorna() {
+  const OPKEY = 'listino:b2b:op';
+  const mioOp = await kvGet(OPKEY);
+  const d = await shopifyGraphQL('{ currentBulkOperation { id status url errorCode objectCount } }');
+  const cur = d.currentBulkOperation;
+  if (mioOp && cur && cur.id === mioOp) {
+    if (cur.status === 'RUNNING' || cur.status === 'CREATED') return { stato: 'in_corso', oggetti: cur.objectCount };
+    if (cur.status === 'COMPLETED') {
+      const testo = cur.url ? await (await fetch(cur.url)).text() : '';
+      const prodotti = listinoDaJsonl(testo);
+      await listinoSalva(prodotti); await kvDel(OPKEY);
+      return { stato: 'pronto', prodotti: prodotti.length };
+    }
+    await kvDel(OPKEY);
+    return { stato: 'errore', errore: 'Scarico Shopify ' + cur.status + (cur.errorCode ? ' ' + cur.errorCode : '') };
+  }
+  if (cur && (cur.status === 'RUNNING' || cur.status === 'CREATED')) return { stato: 'occupato' };
+  const st = await shopifyGraphQL('mutation($q: String!) { bulkOperationRunQuery(query: $q) { bulkOperation { id status } userErrors { field message } } }', { q: LISTINO_BULK_QUERY });
+  const errs = st.bulkOperationRunQuery.userErrors || [];
+  if (errs.length) return { stato: 'errore', errore: errs.map(e => e.message).join('; ') };
+  await kvSetEx(OPKEY, 86400, st.bulkOperationRunQuery.bulkOperation.id);
+  return { stato: 'in_corso' };
+}
+function listinoRicarichi(testo) {
+  // "20" = stesso ricarico per tutto; "T:25,D:15,M:15" = per provenienza (T magazzino, D e M fornitori)
+  const s = String(testo || '').trim(); if (!s) return null;
+  if (/^[0-9]+([.,][0-9]+)?$/.test(s)) { const x = parseFloat(s.replace(',', '.')); return { T: x, D: x, M: x }; }
+  const out = {}; s.split(',').forEach(p => { const m = p.trim().match(/^([TDM]):([0-9]+(?:[.][0-9]+)?)$/i); if (m) out[m[1].toUpperCase()] = parseFloat(m[2]); });
+  return out.T != null && out.D != null && out.M != null ? out : null;
+}
+function listinoCodice(sku) { return String(sku || '').replace(/^(DUO|AMM)-/, '').replace(/( T_[^ ]+|-[^-|]+)$/, ''); }
+async function listinoDati(partner, admin, rParam) {
+  const letto = await listinoLeggi();
+  let ric = admin && rParam ? listinoRicarichi(rParam) : null, salvato = null;
+  try { const c = await kvGet('listino:cfg:' + partner); if (c) salvato = JSON.parse(c); } catch (e) {}
+  if (!ric) ric = salvato;
+  if (!letto) return { success: true, pronto: false, vecchio: true };
+  const eta = Math.round((Date.now() - letto.meta.t) / 60000);
+  const base = { success: true, pronto: true, aggiornato: letto.meta.t, vecchio: eta > LISTINO_VECCHIO_MIN, partner: LISTINO_PARTNER[partner].nome };
+  if (!ric) return { ...base, senza_ricarico: true, righe: [], ricarico_salvato: null };
+  const righe = []; let senzaCosto = 0, sopraSito = 0;
+  letto.prodotti.forEach(p => {
+    const costi = p.v.map(x => x.k).filter(x => x > 0);
+    if (!costi.length) { senzaCosto++; return; }
+    const costo = Math.max.apply(null, costi);
+    const b2b = Math.ceil(costo * (1 + (ric[p.f] || 0) / 100));
+    const sito = Math.min.apply(null, p.v.map(x => x.p).filter(x => x > 0).concat([Infinity]));
+    const retail = Math.max.apply(null, p.v.map(x => x.r || x.p));
+    const sopra = isFinite(sito) && b2b > sito / 1.22; if (sopra) sopraSito++;
+    const r = { h: p.h, n: p.n, b: p.b, y: p.y, i: p.i, c: p.v[0].c, cod: listinoCodice(p.v[0].s), v: p.v.map(x => ({ t: x.t, q: x.q, s: admin ? x.s : undefined })), retail: Math.round(retail), b2b };
+    if (admin) { r.costo = Math.round(costo * 100) / 100; r.f = p.f; r.sito = isFinite(sito) ? sito : 0; r.sopra = sopra; }
+    righe.push(r);
+  });
+  righe.sort((a, b) => (a.b || '').localeCompare(b.b || '') || (a.n || '').localeCompare(b.n || ''));
+  const out = { ...base, righe };
+  if (admin) { out.admin = true; out.ricarico = ric; out.ricarico_salvato = salvato; out.senza_costo = senzaCosto; out.sopra_sito = sopraSito; }
+  return out;
+}
+const LISTINO_HTML = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>T.Luxy · Listino B2B</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;background:#F6F3EC;color:#1A1A1A}
+header{background:#1A1A1A;color:#fff;padding:18px 20px}header h1{margin:0;font-size:1.15rem;letter-spacing:.04em}header p{margin:4px 0 0;font-size:.82rem;color:#CFC8B8}
+.bar{position:sticky;top:0;background:#F6F3EC;padding:12px 20px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid #E3DDCF;z-index:5}
+.bar input,.bar select{font:inherit;padding:9px 10px;border:1px solid #D4CDBC;border-radius:8px;background:#fff;min-width:0}
+.bar input[type=search]{flex:1 1 220px}.bar button,.adm button{font:inherit;padding:9px 14px;border:0;border-radius:8px;background:#1A1A1A;color:#fff;cursor:pointer}
+.info{padding:10px 20px;font-size:.82rem;color:#5B564B}.info b{color:#1A1A1A}
+.adm{margin:10px 20px;padding:12px;border:1px dashed #B3261E;border-radius:10px;background:#fff;font-size:.85rem}.adm input{font:inherit;padding:7px 9px;border:1px solid #D4CDBC;border-radius:8px;width:170px}
+.wrap{padding:0 20px 40px}table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden}
+th,td{padding:10px;text-align:left;border-bottom:1px solid #EFEBE0;font-size:.86rem;vertical-align:middle}th{font-size:.7rem;text-transform:uppercase;letter-spacing:.06em;color:#7A7467;background:#FBF9F4}
+td.n,th.n{text-align:right;white-space:nowrap}td img{width:54px;height:54px;object-fit:cover;border-radius:6px;background:#EFEBE0;display:block}
+.br{font-weight:600}.tt a{color:inherit;text-decoration:none}.tt a:hover{text-decoration:underline}.sm{color:#7A7467;font-size:.76rem}
+.tg{display:inline-block;margin:1px 3px 1px 0;padding:2px 6px;border:1px solid #E3DDCF;border-radius:6px;font-size:.74rem;white-space:nowrap}
+.b2b{font-weight:700;font-size:.98rem}.warn{color:#B3261E}.more{display:block;margin:16px auto;}
+@media(max-width:720px){th.h,td.h{display:none}th,td{padding:8px 6px}td img{width:44px;height:44px}}
+</style></head><body>
+<header><h1>T.LUXY · LISTINO B2B</h1><p id="sub">Riservato · prezzi IVA esclusa</p></header>
+<div class="bar"><input type="search" id="q" placeholder="Cerca brand, modello, codice"><select id="fb"><option value="">Tutti i brand</option></select><select id="fc"><option value="">Tutte le categorie</option></select><button id="csv">Scarica Excel (CSV)</button></div>
+<div class="adm" id="adm" hidden></div>
+<div class="info" id="info">Carico il listino…</div>
+<div class="wrap"><table id="tab" hidden><thead><tr><th></th><th>Prodotto</th><th class="h">Colore</th><th>Taglie disponibili</th><th class="n h">Retail</th><th class="n">Prezzo B2B</th></tr></thead><tbody id="tb"></tbody></table><button class="more" id="more" hidden>Mostra altri</button></div>
+<script>
+var P='__P__',K='__K__',A='__A__',R='__R__';
+var DATI=null,VISTA=[],MOSTRATI=0,PASSO=100,ATTESA=0;
+function eur(n){return '€'+Math.round(n).toLocaleString('it-IT')}
+function esc(s){return String(s==null?'':s).split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;').split('"').join('&quot;')}
+function qs(){return 'p='+P+'&k='+K+(A?'&a='+A:'')+(R?'&r='+encodeURIComponent(R):'')}
+function carica(){
+  fetch('/api/listino/dati?'+qs()+'&_='+Date.now()).then(function(r){return r.json()}).then(function(d){
+    if(!d||!d.success){document.getElementById('info').textContent='Listino non disponibile.';return}
+    DATI=d;
+    if(d.partner)document.getElementById('sub').textContent='Riservato a '+d.partner+' · prezzi IVA esclusa';
+    if(d.admin)pannello(d);
+    if(!d.pronto){document.getElementById('info').textContent='Preparo il listino per la prima volta, ci vogliono un paio di minuti…';aggiorna();return}
+    if(d.senza_ricarico){document.getElementById('info').textContent='Listino in preparazione: i prezzi saranno disponibili a breve.';if(d.vecchio)aggiorna();return}
+    filtri(d.righe);applica();
+    if(d.vecchio)aggiorna();
+  }).catch(function(){document.getElementById('info').textContent='Listino non disponibile.'});
+}
+function aggiorna(){
+  fetch('/api/listino/aggiorna?p='+P+'&k='+K+'&_='+Date.now()).then(function(r){return r.json()}).then(function(s){
+    if(s.stato==='pronto'){carica();return}
+    if(s.stato==='errore')return;
+    ATTESA++;if(ATTESA<40)setTimeout(aggiorna,8000);
+  }).catch(function(){});
+}
+function pannello(d){
+  var el=document.getElementById('adm');el.hidden=false;
+  var ric=d.ricarico?('magazzino '+d.ricarico.T+'% · fornitore D '+d.ricarico.D+'% · fornitore M '+d.ricarico.M+'%'):'non impostato';
+  var sal=d.ricarico_salvato?('magazzino '+d.ricarico_salvato.T+'% · D '+d.ricarico_salvato.D+'% · M '+d.ricarico_salvato.M+'%'):'nessuno (il partner vede "in preparazione")';
+  el.innerHTML='<b class="warn">Vista interna (solo tu)</b> · in prova: '+esc(ric)+' · attivo per il partner: '+esc(sal)
+   +'<br>Ricarico da provare: <input id="rr" value="'+esc(R)+'" placeholder="20 oppure T:25,D:15,M:15"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
+   +'<br><span class="sm">'+(d.senza_costo||0)+' prodotti esclusi perché senza costo · '+(d.sopra_sito||0)+' prodotti con prezzo B2B più alto del prezzo sito senza IVA (segnati in rosso)</span>';
+  document.getElementById('prova').onclick=function(){var v=document.getElementById('rr').value.trim();location.href='/listino/'+P+'?k='+K+'&a='+A+(v?'&r='+encodeURIComponent(v):'')};
+  document.getElementById('salva').onclick=function(){var v=document.getElementById('rr').value.trim();if(!v)return;if(!confirm('Rendo attivo il ricarico '+v+' per il partner. Confermi?'))return;
+    fetch('/api/listino/cfg?p='+P+'&a='+A+'&r='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(j){if(j.success){location.href='/listino/'+P+'?k='+K+'&a='+A}else{window.console.log(j)}})};
+}
+function filtri(righe){
+  var b={},c={};righe.forEach(function(r){if(r.b)b[r.b]=1;if(r.y)c[r.y]=1});
+  var fb=document.getElementById('fb'),fc=document.getElementById('fc');
+  if(fb.options.length<2)Object.keys(b).sort().forEach(function(x){var o=document.createElement('option');o.value=x;o.textContent=x;fb.appendChild(o)});
+  if(fc.options.length<2)Object.keys(c).sort().forEach(function(x){var o=document.createElement('option');o.value=x;o.textContent=x;fc.appendChild(o)});
+}
+function applica(){
+  if(!DATI||!DATI.righe)return;
+  var q=document.getElementById('q').value.trim().toLowerCase(),b=document.getElementById('fb').value,c=document.getElementById('fc').value;
+  VISTA=DATI.righe.filter(function(r){
+    if(b&&r.b!==b)return false;if(c&&r.y!==c)return false;
+    if(q){var t=(r.b+' '+r.n+' '+r.cod+' '+r.c).toLowerCase();if(t.indexOf(q)<0)return false}
+    return true});
+  MOSTRATI=0;document.getElementById('tb').innerHTML='';document.getElementById('tab').hidden=false;altri();
+  var pezzi=VISTA.reduce(function(t,r){return t+r.v.reduce(function(s,x){return s+x.q},0)},0);
+  var quando=new Date(DATI.aggiornato).toLocaleString('it-IT',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+  document.getElementById('info').innerHTML='<b>'+VISTA.length.toLocaleString('it-IT')+'</b> prodotti · <b>'+pezzi.toLocaleString('it-IT')+'</b> pezzi disponibili · aggiornato il '+quando+(DATI.vecchio?' · sto aggiornando…':'');
+}
+function riga(r){
+  var tg=r.v.map(function(x){return '<span class="tg">'+esc(x.t||'unica')+' · '+x.q+'</span>'}).join('');
+  var extra=DATI.admin?'<div class="sm">costo '+eur(r.costo)+' · sito '+eur(r.sito)+' · '+(r.f==='T'?'magazzino':'fornitore '+r.f)+'</div>':'';
+  return '<tr><td>'+(r.i?'<img loading="lazy" src="'+esc(r.i)+'&width=120" alt="">':'')+'</td>'
+   +'<td class="tt"><div class="br">'+esc(r.b)+'</div><a href="https://tluxy.com/products/'+esc(r.h)+'" target="_blank" rel="noopener">'+esc(r.n)+'</a><div class="sm">'+esc(r.cod)+'</div>'+extra+'</td>'
+   +'<td class="h">'+esc(r.c)+'</td><td>'+tg+'</td><td class="n h">'+eur(r.retail)+'</td><td class="n b2b'+(r.sopra?' warn':'')+'">'+eur(r.b2b)+'</td></tr>';
+}
+function altri(){
+  var pezzo=VISTA.slice(MOSTRATI,MOSTRATI+PASSO);document.getElementById('tb').insertAdjacentHTML('beforeend',pezzo.map(riga).join(''));
+  MOSTRATI+=pezzo.length;document.getElementById('more').hidden=MOSTRATI>=VISTA.length;
+}
+function csv(){
+  if(!VISTA.length)return;var NL=String.fromCharCode(13,10),sep=';';
+  var c=function(v){return '"'+String(v==null?'':v).split('"').join('""')+'"'};
+  var out=[['Brand','Prodotto','Codice','Colore','Taglia','Disponibili','Retail','Prezzo B2B (IVA esclusa)','Link'].map(c).join(sep)];
+  VISTA.forEach(function(r){r.v.forEach(function(x){out.push([r.b,r.n,r.cod,r.c,x.t,x.q,r.retail,r.b2b,'https://tluxy.com/products/'+r.h].map(c).join(sep))})});
+  var blob=new Blob([String.fromCharCode(65279)+out.join(NL)],{type:'text/csv;charset=utf-8'});
+  var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='listino-b2b-tluxy.csv';document.body.appendChild(a);a.click();a.remove();
+}
+var T=0;document.getElementById('q').addEventListener('input',function(){clearTimeout(T);T=setTimeout(applica,200)});
+document.getElementById('fb').addEventListener('change',applica);document.getElementById('fc').addEventListener('change',applica);
+document.getElementById('more').addEventListener('click',altri);document.getElementById('csv').addEventListener('click',csv);
+carica();
+</script></body></html>
+`;
+
 const DUO_BULK_QUERY = `{ products(query: "tag:'TLX_PRODUCT:DUO' AND status:active") { edges { node { id handle title vendor productType tags metafield(namespace: "custom", key: "prezzo_miinto") { value } variants { edges { node { id sku price compareAtPrice inventoryQuantity inventoryItem { unitCost { amount } } } } } } } } }`;
 
 function analizzaCatalogoDuo(jsonl, giornoISO) {
@@ -6355,6 +6561,36 @@ export default async function handler(req, res) {
     // ============ WEBHOOK SHOPIFY (pubblico, verificato con HMAC) ============
     // v5.85: coda righe per il foglio DUOMO Orders (letta da Apps Script con token dedicato)
     // v6.05: testo dello script dei fogli (per installarlo dall'editor Apps Script senza copia-incolla a mano)
+    // v6.10: listino B2B dinamico per partner (pagina pubblica con chiave nel link)
+    if (path.startsWith('/listino/') || path.startsWith('/api/listino/')) {
+      const partner = path.startsWith('/listino/') ? (path.split('/')[2] || '') : (query.get('p') || '');
+      if (!LISTINO_PARTNER[partner] || !CRON_SECRET) return res.status(404).send('Not found');
+      const kOk = query.get('k') === listinoToken(partner, 'k');
+      const aOk = kOk && query.get('a') === listinoToken(partner, 'a');
+      res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      if (!kOk && !(path === '/api/listino/cfg' && query.get('a') === listinoToken(partner, 'a'))) return res.status(404).send('Not found');
+      try {
+        if (path.startsWith('/listino/')) {
+          const pulito = (x) => String(x || '').replace(/[^A-Za-z0-9:,.]/g, '');
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.status(200).send(LISTINO_HTML.replace('__P__', partner).replace('__K__', pulito(query.get('k'))).replace('__A__', aOk ? pulito(query.get('a')) : '').replace('__R__', aOk ? pulito(query.get('r')) : ''));
+        }
+        if (path === '/api/listino/dati') return res.json(await listinoDati(partner, aOk, query.get('r')));
+        if (path === '/api/listino/aggiorna') {
+          // parte solo se i dati sono davvero vecchi o se uno scarico è già in corso
+          const m = await kvGet('listino:b2b:meta'), inCorso = await kvGet('listino:b2b:op');
+          if (m && !inCorso && Date.now() - JSON.parse(m).t < LISTINO_VECCHIO_MIN * 60000) return res.json({ stato: 'pronto', fresco: true });
+          return res.json(await listinoAggiorna());
+        }
+        if (path === '/api/listino/cfg') {
+          const ric = listinoRicarichi(query.get('r'));
+          if (!ric) return res.json({ success: false, error: 'Ricarico non valido: scrivi 20 oppure T:25,D:15,M:15' });
+          await kvSetBody('listino:cfg:' + partner, JSON.stringify(ric));
+          return res.json({ success: true, ricarico: ric });
+        }
+      } catch (e) { return res.status(500).json({ success: false, error: e.message }); }
+      return res.status(404).send('Not found');
+    }
     if (path === '/api/fornitore-dhl/script') {
       res.setHeader('Access-Control-Allow-Origin', 'https://script.google.com'); res.setHeader('Access-Control-Allow-Headers', 'x-token');
       if (req.method === 'OPTIONS') return res.status(204).end();
@@ -6575,6 +6811,11 @@ export default async function handler(req, res) {
       res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', 'inline; filename="DHL-' + awb + '.pdf"');
       return res.status(200).send(Buffer.from(b64, 'base64'));
     }
+    // v6.10: avvio giornaliero dello scarico per il listino B2B (la raccolta avviene alla prima apertura della pagina)
+    if (req.method === 'GET' && path === '/api/cron/listino-b2b') {
+      if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
+      try { return res.json({ ok: true, ...(await listinoAggiorna()) }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+    }
     if (req.method === 'GET' && path === '/api/cron/duomo-dhl') {
       if (!(CRON_SECRET && String(req.headers['authorization'] || '') === 'Bearer ' + CRON_SECRET)) return res.status(401).json({ ok: false });
       try { const trk = await controllaTrackingDuomo(true).catch(e => ({ errore: e.message })); const tagnum = await tagNumeriRecenti(4).catch(e => ({ errore: e.message })); return res.json({ ok: true, ...(await avvisoSpedizioneDuomo()), trk, tagnum }); } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
@@ -6611,6 +6852,7 @@ export default async function handler(req, res) {
       if (query.get('dhl') === 'cap') { DHL_INCROCIO = query.get('x') === '1'; try { return res.json(await dhlCapability(prod, collo)); } finally { DHL_INCROCIO = false; } } if (query.get('dhl') === 'ship') { if ((query.get('x') === '1' ? !prod : prod) && query.get('conferma') !== 'SI') return res.json({ ok: false, error: 'produzione richiede conferma=SI' }); DHL_INCROCIO = query.get('x') === '1'; try { const r = await dhlCreaSpedizione({ prod, collo, riferimento: query.get('rif') || 'PROVA ERP', prodotto: query.get('pc') || 'N' }); return res.json(r); } finally { DHL_INCROCIO = false; } } }
       if (query.get('dhlcombo')) { const E = process.env; const T = String(E.DHL_XML_SITEID_TEST || '').trim(), TP = String(E.DHL_XML_PASSWORD_TEST || '').trim(), P = String(E.DHL_XML_SITEID || '').trim(), PP = String(E.DHL_XML_PASSWORD || '').trim(); const urls = { test: 'https://xmlpitest-ea.dhl.com/XMLShippingServlet', prod: 'https://xmlpi-ea.dhl.com/XMLShippingServlet' }; const combos = { 'siteTEST+passTEST': [T, TP], 'siteTEST+passPROD': [T, PP], 'sitePROD+passTEST': [P, TP], 'sitePROD+passPROD': [P, PP] }; const out = {}; for (const [n, [si, pw]] of Object.entries(combos)) for (const [u, url] of Object.entries(urls)) { const e = { url, site: si, pass: pw, account: String(E.DHL_ACCOUNT || '').trim() }; const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0"><Request><ServiceHeader><MessageTime>' + new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00') + '</MessageTime><MessageReference>TLUXYCOMBO000000000000000000000</MessageReference><SiteID>' + dhlEsc(si) + '</SiteID><Password>' + dhlEsc(pw) + '</Password></ServiceHeader></Request><LanguageCode>it</LanguageCode><AWBNumber>9013057502</AWBNumber><LevelOfDetails>LAST_CHECK_POINT_ONLY</LevelOfDetails></req:KnownTrackingRequest>'; try { const r = await dhlPost(e, xml); out[n + '@' + u] = r.errori.length ? r.errori.join('|').slice(0, 80) : 'OK'; } catch (x) { out[n + '@' + u] = 'err ' + x.message; } } return res.json({ prefissi: { siteTEST: T.slice(0, 4), sitePROD: P.slice(0, 4) }, uguali: { site: T === P, pass: TP === PP }, hash: { siteTEST: crypto.createHash('sha256').update(T).digest('hex').slice(0, 6), sitePROD: crypto.createHash('sha256').update(P).digest('hex').slice(0, 6), passTEST: crypto.createHash('sha256').update(TP).digest('hex').slice(0, 6), passPROD: crypto.createHash('sha256').update(PP).digest('hex').slice(0, 6) }, out }); }
       if (query.get('sql')) { const token = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q: query.get('sql') } }) }); return res.json(await r.json()); }
+      if (query.get('listino')) { const pt = query.get('listino'); if (!LISTINO_PARTNER[pt]) return res.json({ error: 'partner sconosciuto' }); const base = 'https://erp-marginalita-last.vercel.app/listino/' + pt + '?k=' + listinoToken(pt, 'k'); return res.json({ partner: base, interno: base + '&a=' + listinoToken(pt, 'a'), passo: query.get('avanza') === '1' ? await listinoAggiorna() : null, meta: await kvGet('listino:b2b:meta'), cfg: await kvGet('listino:cfg:' + pt) }); }
       if (query.get('yoy')) { const p = query.get('yoy').split(','); return res.json(await incassoAnnoPrima(p[0], p[1])); }
       if (query.get('trk')) return res.json(await dhlTracking(query.get('trk'), query.get('live') === '1'));
       if (query.get('trkall')) return res.json(await controllaTrackingDuomo(true));

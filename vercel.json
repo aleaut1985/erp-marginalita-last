@@ -26,6 +26,10 @@
     {
       "path": "/api/cron/duomo-dhl",
       "schedule": "0 9 * * 1-5"
+    },
+    {
+      "path": "/api/cron/listino-b2b",
+      "schedule": "20 5 * * *"
     }
   ]
 }
