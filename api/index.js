@@ -1510,14 +1510,14 @@ async function trafficoSito(da, a) {
   return v;
 }
 
-// v6.09: incassato per giorno dello stesso periodo dell'anno precedente (vendite totali Shopify, IVA inclusa, al netto dei resi), indicizzato sul giorno di quest'anno
+// v6.09: incassato per giorno dello stesso periodo dell'anno precedente (vendite totali Shopify del giorno, resi esclusi), indicizzato sul giorno di quest'anno
 async function incassoAnnoPrima(da, a) {
   const key = 'y|' + da + '|' + a; const c = trafficoCache.get(key);
   if (c && Date.now() - c.t < 6 * 60 * 60 * 1000) return c.v;
   const meno1 = (g) => (parseInt(g.slice(0, 4)) - 1) + g.slice(4);
   const pda = meno1(da), pa = meno1(a);
   const token = await getShopifyAccessToken();
-  const q = `FROM sales SHOW total_sales, orders TIMESERIES day SINCE ${pda} UNTIL ${pa}`;
+  const q = `FROM sales SHOW total_sales, orders WHERE order_or_return = 'order' TIMESERIES day SINCE ${pda} UNTIL ${pa}`; // solo vendite: i resi registrati quel giorno non contano
   const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q } }) });
   const j = await r.json();
   if (j.errors) throw new Error(JSON.stringify(j.errors).slice(0, 300));
