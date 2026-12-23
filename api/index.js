@@ -1948,7 +1948,7 @@ carica();
 // Pagina con link privato per un partner B2B: prodotti attivi con giacenza, prezzo B2B = costo + ricarico (IVA esclusa).
 // I dati arrivano da Shopify con uno scarico in blocco, salvati in KV e rinfrescati quando la pagina li trova vecchi.
 const LISTINO_BULK_QUERY = `{ products(query: "status:active AND inventory_total:>0") { edges { node { id handle title vendor productType tags featuredImage { url } variants { edges { node { id sku price compareAtPrice inventoryQuantity selectedOptions { name value } inventoryItem { unitCost { amount } } } } } } } } }`;
-const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE' } };
+const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE', prova: 'D:10,M:15,TOP:150,JQ:100' } }; // prova = regole mostrate solo nella vista interna finché non ne viene attivata una
 const LISTINO_VECCHIO_MIN = 120; // dopo quanti minuti la pagina chiede dati nuovi
 function listinoToken(partner, tipo) { return crypto.createHash('sha256').update('listino|' + partner + '|' + tipo + '|' + CRON_SECRET).digest('hex').slice(0, 24); }
 function listinoDaJsonl(jsonl) {
@@ -2034,6 +2034,7 @@ async function listinoDati(partner, admin, rParam) {
   let ric = admin && rParam ? listinoRicarichi(rParam) : null, salvato = null;
   try { const c = await kvGet('listino:cfg:' + partner); if (c) salvato = JSON.parse(c); } catch (e) {}
   if (!ric) ric = salvato;
+  let inProva = false; if (!ric && admin && LISTINO_PARTNER[partner].prova) { ric = listinoRicarichi(LISTINO_PARTNER[partner].prova); inProva = true; }
   if (!letto) return { success: true, pronto: false, vecchio: true };
   const eta = Math.round((Date.now() - letto.meta.t) / 60000);
   const base = { success: true, pronto: true, aggiornato: letto.meta.t, vecchio: eta > LISTINO_VECCHIO_MIN, partner: LISTINO_PARTNER[partner].nome };
@@ -2056,7 +2057,7 @@ async function listinoDati(partner, admin, rParam) {
   });
   righe.sort((a, b) => (a.b || '').localeCompare(b.b || '') || (a.n || '').localeCompare(b.n || ''));
   const out = { ...base, righe };
-  if (admin) { out.admin = true; out.ricarico = ric; out.ricarico_salvato = salvato; out.senza_costo = senzaCosto; out.sopra_sito = sopraSito; out.senza_regola = senzaRegola; out.costo_stimato = stimati; out.per_regola = perRegola; }
+  if (admin) { out.admin = true; out.in_prova = inProva; out.ricarico = ric; out.ricarico_salvato = salvato; out.senza_costo = senzaCosto; out.sopra_sito = sopraSito; out.senza_regola = senzaRegola; out.costo_stimato = stimati; out.per_regola = perRegola; }
   return out;
 }
 const LISTINO_HTML = `<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
@@ -2074,7 +2075,7 @@ th,td{padding:10px;text-align:left;border-bottom:1px solid #EFEBE0;font-size:.86
 td.n,th.n{text-align:right;white-space:nowrap}td img{width:54px;height:54px;object-fit:cover;border-radius:6px;background:#EFEBE0;display:block}
 .br{font-weight:600}.tt a{color:inherit;text-decoration:none}.tt a:hover{text-decoration:underline}.sm{color:#7A7467;font-size:.76rem}
 .tg{display:inline-block;margin:1px 3px 1px 0;padding:2px 6px;border:1px solid #E3DDCF;border-radius:6px;font-size:.74rem;white-space:nowrap}
-.b2b{font-weight:700;font-size:.98rem}.warn{color:#B3261E}.more{display:block;margin:16px auto;}
+[hidden]{display:none!important}.b2b{font-weight:700;font-size:.98rem}.warn{color:#B3261E}.more{display:block;margin:16px auto;}
 @media(max-width:720px){th.h,td.h{display:none}th,td{padding:8px 6px}td img{width:44px;height:44px}}
 </style></head><body>
 <header><h1>T.LUXY · LISTINO B2B</h1><p id="sub">Riservato · prezzi IVA esclusa</p></header>
@@ -2113,12 +2114,12 @@ function pannello(d){
   var ric=d.ricarico?dici(d.ricarico):'non impostate';
   var sal=d.ricarico_salvato?dici(d.ricarico_salvato):'nessuna (il partner vede "in preparazione")';
   el.innerHTML='<b class="warn">Vista interna (solo tu)</b> · in prova: '+esc(ric)+' · attivo per il partner: '+esc(sal)
-   +'<br>Regole da provare: <input id="rr" style="width:260px" value="'+esc(R||dici(d.ricarico_salvato))+'" placeholder="D:10,M:15,TOP:150,JQ:100,T:25"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
+   +'<br>Regole da provare: <input id="rr" style="width:260px" value="'+esc(R||dici(d.ricarico_salvato)||dici(d.ricarico))+'" placeholder="D:10,M:15,TOP:150,JQ:100,T:25"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
    +'<br><span class="sm">D e M = ricarico % fornitori · TOP = euro sopra il costo per il lusso top · JQ = euro sopra il costo Jacquemus · T = ricarico % altri brand di magazzino</span>'
    +'<br><span class="sm">'+(d.senza_regola||0)+' prodotti fuori listino perché senza regola (altri brand di magazzino) · '+(d.senza_costo||0)+' senza costo · '+(d.costo_stimato||0)+' con costo stimato dal retail · '+(d.sopra_sito||0)+' con prezzo B2B più alto del prezzo sito senza IVA (in rosso)</span>';
-  document.getElementById('prova').onclick=function(){var v=document.getElementById('rr').value.trim();location.href='/listino/'+P+'?k='+K+'&a='+A+(v?'&r='+encodeURIComponent(v):'')};
+  document.getElementById('prova').onclick=function(){var v=document.getElementById('rr').value.trim();location.href='/listino/'+P+'?k='+A+(v?'&r='+encodeURIComponent(v):'')};
   document.getElementById('salva').onclick=function(){var v=document.getElementById('rr').value.trim();if(!v)return;if(!confirm('Rendo attive le regole '+v+' per il partner. Confermi?'))return;
-    fetch('/api/listino/cfg?p='+P+'&a='+A+'&r='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(j){if(j.success){location.href='/listino/'+P+'?k='+K+'&a='+A}else{window.console.log(j)}})};
+    fetch('/api/listino/cfg?p='+P+'&a='+A+'&r='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(j){if(j.success){location.href='/listino/'+P+'?k='+A}else{window.console.log(j)}})};
 }
 function filtri(righe){
   var b={},c={};righe.forEach(function(r){if(r.b)b[r.b]=1;if(r.y)c[r.y]=1});
@@ -6579,15 +6580,17 @@ export default async function handler(req, res) {
     if (path.startsWith('/listino/') || path.startsWith('/api/listino/')) {
       const partner = path.startsWith('/listino/') ? (path.split('/')[2] || '') : (query.get('p') || '');
       if (!LISTINO_PARTNER[partner] || !CRON_SECRET) return res.status(404).send('Not found');
-      const kOk = query.get('k') === listinoToken(partner, 'k');
-      const aOk = kOk && query.get('a') === listinoToken(partner, 'a');
+      // v6.12: la vista interna si apre anche con un link a un solo parametro (k = chiave interna)
+      const kInterna = query.get('k') === listinoToken(partner, 'a');
+      const kOk = kInterna || query.get('k') === listinoToken(partner, 'k');
+      const aOk = kInterna || (kOk && query.get('a') === listinoToken(partner, 'a'));
       res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Robots-Tag', 'noindex, nofollow');
       if (!kOk && !(path === '/api/listino/cfg' && query.get('a') === listinoToken(partner, 'a'))) return res.status(404).send('Not found');
       try {
         if (path.startsWith('/listino/')) {
           const pulito = (x) => String(x || '').replace(/[^A-Za-z0-9:,.]/g, '');
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          return res.status(200).send(LISTINO_HTML.replace('__P__', partner).replace('__K__', pulito(query.get('k'))).replace('__A__', aOk ? pulito(query.get('a')) : '').replace('__R__', aOk ? pulito(query.get('r')) : ''));
+          return res.status(200).send(LISTINO_HTML.replace('__P__', partner).replace('__K__', listinoToken(partner, 'k')).replace('__A__', aOk ? listinoToken(partner, 'a') : '').replace('__R__', aOk ? pulito(query.get('r')) : ''));
         }
         if (path === '/api/listino/dati') return res.json(await listinoDati(partner, aOk, query.get('r')));
         if (path === '/api/listino/aggiorna') {
