@@ -2127,7 +2127,7 @@ function filtri(righe){
   if(fc.options.length<2)Object.keys(c).sort().forEach(function(x){var o=document.createElement('option');o.value=x;o.textContent=x;fc.appendChild(o)});
 }
 function applica(){
-  if(!DATI||!DATI.righe)return;
+  if(!DATI||!DATI.righe||DATI.senza_ricarico)return;
   var q=document.getElementById('q').value.trim().toLowerCase(),b=document.getElementById('fb').value,c=document.getElementById('fc').value;
   VISTA=DATI.righe.filter(function(r){
     if(b&&r.b!==b)return false;if(c&&r.y!==c)return false;
