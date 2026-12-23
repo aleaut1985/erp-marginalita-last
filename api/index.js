@@ -1510,6 +1510,30 @@ async function trafficoSito(da, a) {
   return v;
 }
 
+// v6.09: incassato per giorno dello stesso periodo dell'anno precedente (vendite totali Shopify, IVA inclusa, al netto dei resi), indicizzato sul giorno di quest'anno
+async function incassoAnnoPrima(da, a) {
+  const key = 'y|' + da + '|' + a; const c = trafficoCache.get(key);
+  if (c && Date.now() - c.t < 6 * 60 * 60 * 1000) return c.v;
+  const meno1 = (g) => (parseInt(g.slice(0, 4)) - 1) + g.slice(4);
+  const pda = meno1(da), pa = meno1(a);
+  const token = await getShopifyAccessToken();
+  const q = `FROM sales SHOW total_sales, orders TIMESERIES day SINCE ${pda} UNTIL ${pa}`;
+  const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q } }) });
+  const j = await r.json();
+  if (j.errors) throw new Error(JSON.stringify(j.errors).slice(0, 300));
+  const res = j.data && j.data.shopifyqlQuery;
+  if (!res || !res.tableData) throw new Error('ShopifyQL: ' + ((res && res.parseErrors || []).join('; ') || 'nessun dato'));
+  const cols = (res.tableData.columns || []).map(x => x.name);
+  const v = {};
+  (res.tableData.rows || []).forEach(x => {
+    const o = Array.isArray(x) ? Object.fromEntries(cols.map((n, i) => [n, x[i]])) : x;
+    const g = String(o.day || '').slice(0, 10); if (!g) return;
+    v[(parseInt(g.slice(0, 4)) + 1) + g.slice(4)] = { inc: Math.round(parseFloat(o.total_sales) || 0), n: parseInt(o.orders) || 0 };
+  });
+  trafficoCache.set(key, { t: Date.now(), v });
+  return v;
+}
+
 // v5.60: da dove arrivano le visite (fonte + sito di provenienza)
 async function trafficoFonti(da, a) {
   const key = 'f|' + da + '|' + a; const c = trafficoCache.get(key);
@@ -3536,6 +3560,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .traffic .t-bar.last { background: var(--black); }
   .traffic .t-bars { cursor: pointer; }
   .traffic .t-bar.sel { background: #0F5A4A; }
+  .traffic .t-yoy { color: var(--gray-500); }
+  .traffic .t-yoy .su { color: #0F5A4A; }
+  .traffic .t-yoy .giu { color: #B3261E; }
   .traffic .t-day { grid-column: 1 / -1; font-size: 0.82rem; line-height: 1.5; padding: 8px 10px; border: 1px solid var(--gray-200, #E5E0D6); border-radius: 10px; background: #fff; }
   .traffic .t-axis { grid-column: 1 / -1; display: flex; justify-content: space-between; font-size: 0.66rem; color: var(--gray-500); margin-top: -4px; }
   .traffic .t-kpi.t-click { cursor: pointer; } .traffic .t-kpi.t-click:hover { border-color: #CFC7B8; }
@@ -4460,7 +4487,7 @@ async function fetchAnalytics(url) {
 }
 
 // v6.07: toccando una barra del grafico si vede il giorno: incassato, ordini, margine, visite e conversione
-var INC_GIORNI = {}, TRAFFICO_GG = [];
+var INC_GIORNI = {}, TRAFFICO_GG = [], INC_PRIMA = null;
 function incassoPerGiorno(breakdown) {
   var out = {}, f = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit' });
   Object.keys(breakdown || {}).forEach(function (k) {
@@ -4483,6 +4510,15 @@ function toccaBarra(ev) {
   det.hidden = false;
   det.innerHTML = '<b>' + x.d.slice(8, 10) + '/' + x.d.slice(5, 7) + '</b> · incassato <b>€' + it(v.inc) + '</b> · ' + v.n + ' ordini · margine €' + it(v.mar)
     + '<br>' + it(x.s) + ' visite · conversione ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%';
+  // v6.09: confronto con lo stesso giorno dell'anno precedente
+  var p = INC_PRIMA && INC_PRIMA[x.d];
+  if (p) {
+    var anno = parseInt(x.d.slice(0, 4)) - 1, diff = p.inc > 0 ? Math.round((v.inc - p.inc) / p.inc * 100) : null;
+    det.innerHTML += '<br><span class="t-yoy">' + x.d.slice(8, 10) + '/' + x.d.slice(5, 7) + '/' + anno + ': €' + it(p.inc) + ' · ' + p.n + ' ordini'
+      + (diff === null ? '' : ' · <b class="' + (diff >= 0 ? 'su' : 'giu') + '">' + (diff >= 0 ? '▲ +' : '▼ ') + diff + '%</b>') + '</span>';
+  } else if (INC_PRIMA) {
+    det.innerHTML += '<br><span class="t-yoy">anno precedente: nessuna vendita quel giorno</span>';
+  }
 }
 
 // v5.59: visite giornaliere e tasso di conversione del sito per il periodo scelto
@@ -4495,7 +4531,7 @@ function caricaTraffico(qs) {
       return;
     }
     var gg = t.giorni || [], n = gg.length || 1, media = Math.round(t.sessioni / n);
-    TRAFFICO_GG = gg;
+    TRAFFICO_GG = gg; INC_PRIMA = t.anno_prima || null;
     var it = function (v) { return Math.round(v).toLocaleString('it-IT'); };
     var html = '<div class="t-kpi t-click" role="button" tabindex="0" onclick="toggleFonti()" onkeydown="if(event.key===&quot;Enter&quot;)toggleFonti()"><div class="ch-lab">Visite sito <span class="t-more">· da dove ›</span></div><div class="t-val">' + it(t.sessioni) + '</div><div class="t-sub">' + (n > 1 ? 'media ' + it(media) + ' al giorno' : 'sessioni tluxy.com') + '</div></div>'
       + '<div class="t-kpi"><div class="ch-lab">Conversione</div><div class="t-val">' + t.conversione.toFixed(2).replace('.', ',') + '%</div><div class="t-sub">' + it(t.checkout) + ' acquisti sul sito</div></div>';
@@ -6574,6 +6610,7 @@ export default async function handler(req, res) {
       if (query.get('dhl') === 'dump') { const e = DHL_ENV(true); const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0">' + dhlHeader(e, '1.0').replace(/<MetaData>.*<\/MetaData>/, '') + '<LanguageCode>it</LanguageCode><AWBNumber>9013057502</AWBNumber><LevelOfDetails>LAST_CHECK_POINT_ONLY</LevelOfDetails></req:KnownTrackingRequest>'; const r = await dhlPost(e, xml); return res.json({ url: e.url, siteid: e.site, account: e.account, richiesta: xml.replace(/<Password>[^<]*<\/Password>/, '<Password>********</Password>'), http: r.http, risposta: r.txt.slice(0, 2500) }); }
       if (query.get('dhl') === 'cap') { DHL_INCROCIO = query.get('x') === '1'; try { return res.json(await dhlCapability(prod, collo)); } finally { DHL_INCROCIO = false; } } if (query.get('dhl') === 'ship') { if ((query.get('x') === '1' ? !prod : prod) && query.get('conferma') !== 'SI') return res.json({ ok: false, error: 'produzione richiede conferma=SI' }); DHL_INCROCIO = query.get('x') === '1'; try { const r = await dhlCreaSpedizione({ prod, collo, riferimento: query.get('rif') || 'PROVA ERP', prodotto: query.get('pc') || 'N' }); return res.json(r); } finally { DHL_INCROCIO = false; } } }
       if (query.get('dhlcombo')) { const E = process.env; const T = String(E.DHL_XML_SITEID_TEST || '').trim(), TP = String(E.DHL_XML_PASSWORD_TEST || '').trim(), P = String(E.DHL_XML_SITEID || '').trim(), PP = String(E.DHL_XML_PASSWORD || '').trim(); const urls = { test: 'https://xmlpitest-ea.dhl.com/XMLShippingServlet', prod: 'https://xmlpi-ea.dhl.com/XMLShippingServlet' }; const combos = { 'siteTEST+passTEST': [T, TP], 'siteTEST+passPROD': [T, PP], 'sitePROD+passTEST': [P, TP], 'sitePROD+passPROD': [P, PP] }; const out = {}; for (const [n, [si, pw]] of Object.entries(combos)) for (const [u, url] of Object.entries(urls)) { const e = { url, site: si, pass: pw, account: String(E.DHL_ACCOUNT || '').trim() }; const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0"><Request><ServiceHeader><MessageTime>' + new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00') + '</MessageTime><MessageReference>TLUXYCOMBO000000000000000000000</MessageReference><SiteID>' + dhlEsc(si) + '</SiteID><Password>' + dhlEsc(pw) + '</Password></ServiceHeader></Request><LanguageCode>it</LanguageCode><AWBNumber>9013057502</AWBNumber><LevelOfDetails>LAST_CHECK_POINT_ONLY</LevelOfDetails></req:KnownTrackingRequest>'; try { const r = await dhlPost(e, xml); out[n + '@' + u] = r.errori.length ? r.errori.join('|').slice(0, 80) : 'OK'; } catch (x) { out[n + '@' + u] = 'err ' + x.message; } } return res.json({ prefissi: { siteTEST: T.slice(0, 4), sitePROD: P.slice(0, 4) }, uguali: { site: T === P, pass: TP === PP }, hash: { siteTEST: crypto.createHash('sha256').update(T).digest('hex').slice(0, 6), sitePROD: crypto.createHash('sha256').update(P).digest('hex').slice(0, 6), passTEST: crypto.createHash('sha256').update(TP).digest('hex').slice(0, 6), passPROD: crypto.createHash('sha256').update(PP).digest('hex').slice(0, 6) }, out }); }
+      if (query.get('yoy')) { const p = query.get('yoy').split(','); return res.json(await incassoAnnoPrima(p[0], p[1])); }
       if (query.get('trk')) return res.json(await dhlTracking(query.get('trk'), query.get('live') === '1'));
       if (query.get('trkall')) return res.json(await controllaTrackingDuomo(true));
       if (query.get('sped')) { const st = await pezziDuomoDaSpedire(); return res.json({ proposta: st.proposta, ordini: st.ordini, pezzi: st.pezzi.map(p => [p.ordine, p.sku, p.articolo, p.tipo, p.scarpa]) }); }
@@ -6951,7 +6988,9 @@ export default async function handler(req, res) {
       try {
         const rg = getDateRange(query.get('periodo') || 'today', query.get('from'), query.get('to'));
         const da = getRomeDateString(new Date(rg.dateFrom)), a = getRomeDateString(new Date(rg.dateTo));
-        return res.json({ success: true, da, a, ...(await trafficoSito(da, a)) });
+        const base = await trafficoSito(da, a);
+        let anno_prima = null; try { anno_prima = await incassoAnnoPrima(da, a); } catch (e) { console.error('incassoAnnoPrima', e.message); }
+        return res.json({ success: true, da, a, ...base, anno_prima });
       } catch (e) {
         let scopes = null;
         try { const t = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/oauth/access_scopes.json`, { headers: { 'X-Shopify-Access-Token': t } }); scopes = (await r.json()).access_scopes?.map(x => x.handle); } catch (_) {}
