@@ -1948,7 +1948,7 @@ carica();
 // Pagina con link privato per un partner B2B: prodotti attivi con giacenza, prezzo B2B = costo + ricarico (IVA esclusa).
 // I dati arrivano da Shopify con uno scarico in blocco, salvati in KV e rinfrescati quando la pagina li trova vecchi.
 const LISTINO_BULK_QUERY = `{ products(query: "status:active AND inventory_total:>0") { edges { node { id handle title vendor productType tags featuredImage { url } variants { edges { node { id sku price compareAtPrice inventoryQuantity selectedOptions { name value } inventoryItem { unitCost { amount } } } } } } } } }`;
-const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE', prova: 'D:10,M:15,TOP:150,TOPP:25,JQ:100' } }; // prova = regole mostrate solo nella vista interna finché non ne viene attivata una
+const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE', prova: 'D:10,M:15,TOP:150,TOPP:25,JQ:100' }, 'gesse-jacquemus': { nome: 'G-ESSE STORE · Jacquemus', brand: 'jacquemus', prova: 'D:10,M:15,TOP:150,TOPP:25,JQ:100' } }; // prova = regole mostrate solo nella vista interna finché non ne viene attivata una
 const LISTINO_VECCHIO_MIN = 120; // dopo quanti minuti la pagina chiede dati nuovi
 function listinoToken(partner, tipo) { return crypto.createHash('sha256').update('listino|' + partner + '|' + tipo + '|' + CRON_SECRET).digest('hex').slice(0, 24); }
 function listinoDaJsonl(jsonl) {
@@ -2042,7 +2042,9 @@ async function listinoDati(partner, admin, rParam) {
   const base = { success: true, pronto: true, aggiornato: letto.meta.t, vecchio: eta > LISTINO_VECCHIO_MIN, partner: LISTINO_PARTNER[partner].nome };
   if (!ric) return { ...base, senza_ricarico: true, righe: [], ricarico_salvato: null };
   const righe = []; let senzaCosto = 0, sopraSito = 0, senzaRegola = 0, stimati = 0; const perRegola = {};
+  const soloBrand = LISTINO_PARTNER[partner].brand; // link limitato a un brand
   letto.prodotti.forEach(p => {
+    if (soloBrand && String(p.b || '').trim().toLowerCase() !== soloBrand) return;
     const costi = p.v.map(x => x.k).filter(x => x > 0);
     const sito = Math.min.apply(null, p.v.map(x => x.p).filter(x => x > 0).concat([Infinity]));
     const retail = Math.max.apply(null, p.v.map(x => x.r || x.p));
