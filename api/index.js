@@ -1948,7 +1948,7 @@ carica();
 // Pagina con link privato per un partner B2B: prodotti attivi con giacenza, prezzo B2B = costo + ricarico (IVA esclusa).
 // I dati arrivano da Shopify con uno scarico in blocco, salvati in KV e rinfrescati quando la pagina li trova vecchi.
 const LISTINO_BULK_QUERY = `{ products(query: "status:active AND inventory_total:>0") { edges { node { id handle title vendor productType tags featuredImage { url } variants { edges { node { id sku price compareAtPrice inventoryQuantity selectedOptions { name value } inventoryItem { unitCost { amount } } } } } } } } }`;
-const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE', prova: 'D:10,M:15,TOP:150,JQ:100' } }; // prova = regole mostrate solo nella vista interna finché non ne viene attivata una
+const LISTINO_PARTNER = { gesse: { nome: 'G-ESSE STORE', prova: 'D:10,M:15,TOP:150,TOPP:25,JQ:100' } }; // prova = regole mostrate solo nella vista interna finché non ne viene attivata una
 const LISTINO_VECCHIO_MIN = 120; // dopo quanti minuti la pagina chiede dati nuovi
 function listinoToken(partner, tipo) { return crypto.createHash('sha256').update('listino|' + partner + '|' + tipo + '|' + CRON_SECRET).digest('hex').slice(0, 24); }
 function listinoDaJsonl(jsonl) {
@@ -2018,14 +2018,16 @@ const LISTINO_TOP = ['saint laurent', 'celine', 'prada', 'miu miu', 'bottega ven
 const LISTINO_STIMA_COSTO = 0.435; // costo stimato = retail − 56,5% (tra −55% e −58%), usato solo se su Shopify il costo manca
 function listinoRicarichi(testo) {
   const s = String(testo || '').trim(); if (!s) return null;
-  const out = {}; s.split(',').forEach(p => { const m = p.trim().match(/^(TOP|JQ|T|D|M):([0-9]+(?:[.][0-9]+)?)$/i); if (m) out[m[1].toUpperCase()] = parseFloat(m[2]); });
+  const out = {}; s.split(',').forEach(p => { const m = p.trim().match(/^(TOPP|TOP|JQ|T|D|M):([0-9]+(?:[.][0-9]+)?)$/i); if (m) out[m[1].toUpperCase()] = parseFloat(m[2]); });
   return out.D != null && out.M != null ? out : null;
 }
+// v6.13: Jacquemus di magazzino, prezzo fisso per modello (mai sotto costo + JQ). TOPP = ricarico % minimo sul lusso top: vale il più alto tra costo + TOP € e costo + TOPP %.
+const LISTINO_JQ_FISSI = [[/grand bambino/i, 340], [/bambino long/i, 340], [/bambino/i, 260]];
 function listinoPrezzo(p, costo, ric) {
   const b = String(p.b || '').trim().toLowerCase();
   if (p.f === 'D' || p.f === 'M') return { b2b: Math.ceil(costo * (1 + ric[p.f] / 100)), regola: p.f };
-  if (b === 'jacquemus') return ric.JQ != null ? { b2b: Math.ceil(costo + ric.JQ), regola: 'JQ' } : null;
-  if (LISTINO_TOP.includes(b)) return ric.TOP != null ? { b2b: Math.ceil(costo + ric.TOP), regola: 'TOP' } : null;
+  if (b === 'jacquemus') { if (ric.JQ == null) return null; const m = LISTINO_JQ_FISSI.find(x => x[0].test(p.n || '')); return { b2b: Math.max(Math.ceil(costo + ric.JQ), m ? m[1] : 0), regola: 'JQ' }; }
+  if (LISTINO_TOP.includes(b)) return ric.TOP != null ? { b2b: Math.ceil(Math.max(costo + ric.TOP, costo * (1 + (ric.TOPP || 0) / 100))), regola: 'TOP' } : null;
   return ric.T != null ? { b2b: Math.ceil(costo * (1 + ric.T / 100)), regola: 'T' } : null;
 }
 function listinoCodice(sku) { return String(sku || '').replace(/^(DUO|AMM)-/, '').replace(/( T_[^ ]+|-[^-|]+)$/, ''); }
@@ -2115,7 +2117,7 @@ function pannello(d){
   var sal=d.ricarico_salvato?dici(d.ricarico_salvato):'nessuna (il partner vede "in preparazione")';
   el.innerHTML='<b class="warn">Vista interna (solo tu)</b> · in prova: '+esc(ric)+' · attivo per il partner: '+esc(sal)
    +'<br>Regole da provare: <input id="rr" style="width:260px" value="'+esc(R||dici(d.ricarico_salvato)||dici(d.ricarico))+'" placeholder="D:10,M:15,TOP:150,JQ:100,T:25"> <button id="prova">Prova</button> <button id="salva">Rendi attivo per il partner</button>'
-   +'<br><span class="sm">D e M = ricarico % fornitori · TOP = euro sopra il costo per il lusso top · JQ = euro sopra il costo Jacquemus · T = ricarico % altri brand di magazzino</span>'
+   +'<br><span class="sm">D e M = ricarico % fornitori · TOP = euro minimi sopra il costo per il lusso top · TOPP = ricarico % minimo per il lusso top · JQ = euro minimi sopra il costo Jacquemus (Grand Bambino e Bambino Long 340 €, Bambino 260 €) · T = ricarico % altri brand di magazzino</span>'
    +'<br><span class="sm">'+(d.senza_regola||0)+' prodotti fuori listino perché senza regola (altri brand di magazzino) · '+(d.senza_costo||0)+' senza costo · '+(d.costo_stimato||0)+' con costo stimato dal retail · '+(d.sopra_sito||0)+' con prezzo B2B più alto del prezzo sito senza IVA (in rosso)</span>';
   document.getElementById('prova').onclick=function(){var v=document.getElementById('rr').value.trim();location.href='/listino/'+P+'?k='+A+(v?'&r='+encodeURIComponent(v):'')};
   document.getElementById('salva').onclick=function(){var v=document.getElementById('rr').value.trim();if(!v)return;if(!confirm('Rendo attive le regole '+v+' per il partner. Confermi?'))return;
