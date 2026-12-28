@@ -1534,6 +1534,30 @@ async function incassoAnnoPrima(da, a) {
   return v;
 }
 
+// v6.15: incassato per giorno di un mese intero, con lo stesso calcolo della dashboard (resi scalati, prezzi B2B). Serve ai confronti con mese e anno precedenti.
+async function incassoMeseErp(mese) {
+  const KEY = 'incmese:v1:' + mese;
+  try { const c = await kvGet(KEY); if (c) return JSON.parse(c); } catch (e) {}
+  const [y, m] = mese.split('-').map(Number), ultimo = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const ordini = await processOrders(await getShopifyOrders('custom', mese + '-01', mese + '-' + String(ultimo).padStart(2, '0')));
+  await caricaPrezziMarkFoy(ordini);
+  const fissi = ordini.filter(o => ['MARK_FOYS', 'THE_BRADERY'].includes(riconosciMarketplace(o).key));
+  let costi = {};
+  if (fissi.length) { const v = new Set(), pr = new Set(); fissi.forEach(o => (o.line_items || []).forEach(li => { if (li.variant_id) v.add(li.variant_id); if (li.product_id) pr.add(li.product_id); })); costi = (await fetchVariantCosts([...v], [...pr])).costs; }
+  const giorni = {};
+  ordini.forEach(o => {
+    const rf = getOrderRefundInfo(o); if (rf.isFullRefund) return;
+    const pf = calcoloPrezzoFisso(riconosciMarketplace(o), o, costi, {});
+    const inc = pf ? pf.incasso : Math.max(0, getOrderCurrencyInfo(o).eurTotal - rf.totalRefundedEur);
+    const g = getRomeDateString(new Date(o.created_at));
+    if (!giorni[g]) giorni[g] = { inc: 0, n: 0 };
+    giorni[g].inc += inc; giorni[g].n++;
+  });
+  Object.values(giorni).forEach(x => { x.inc = Math.round(x.inc); });
+  await kvSetEx(KEY, mese < getRomeDateString().slice(0, 7) ? 86400 : 300, JSON.stringify(giorni));
+  return giorni;
+}
+
 // v5.60: da dove arrivano le visite (fonte + sito di provenienza)
 async function trafficoFonti(da, a) {
   const key = 'f|' + da + '|' + a; const c = trafficoCache.get(key);
@@ -3780,11 +3804,25 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .traffic .t-kpi { background: var(--white); border: 1px solid #ECE8DF; border-radius: 14px; padding: 12px 14px; }
   .traffic .t-val { font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
   .traffic .t-sub { font-size: 0.72rem; color: var(--gray-500); margin-top: 2px; }
-  .traffic .t-bars { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: 3px; height: 54px; padding: 4px 2px 0; }
-  .traffic .t-bar { flex: 1 1 0; min-width: 2px; background: #D9D3C7; border-radius: 3px 3px 0 0; position: relative; }
-  .traffic .t-bar.last { background: var(--black); }
+  .traffic .t-bars { grid-column: 1 / -1; display: flex; align-items: flex-end; gap: 3px; height: 96px; padding: 4px 2px 0; }
+  .traffic .t-col { flex: 1 1 0; min-width: 2px; height: 100%; position: relative; }
+  .traffic .t-bar { position: absolute; left: 0; right: 0; bottom: 0; box-sizing: border-box; background: #D9D3C7; border-radius: 3px 3px 0 0; }
+  .traffic .t-col.last .t-bar { background: var(--black); }
+  .traffic .t-col.fut .t-bar { background: #F3EFE6; border: 1px dashed #A79F8E; border-bottom: 0; }
+  .traffic .t-cmp { position: absolute; left: -1px; right: -1px; height: 2px; background: #B8862B; border-radius: 1px; }
+  .traffic .t-chart { grid-column: 1 / -1; display: grid; gap: 8px; min-width: 0; }
+  .traffic .t-tog { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 0.72rem; color: var(--gray-500); }
+  .traffic .t-tog button { font: inherit; font-size: 0.74rem; padding: 7px 12px; border: 1px solid #E5E0D6; border-radius: 999px; background: #fff; color: #5B564B; cursor: pointer; }
+  .traffic .t-tog button.on { background: var(--black); border-color: var(--black); color: #fff; }
+  .traffic .t-leg { display: inline-block; width: 14px; height: 2px; background: #B8862B; vertical-align: middle; margin-right: 4px; }
+  .traffic .t-mese { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #E5E0D6; border-radius: 10px; border-spacing: 0; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+  .traffic .t-mese th, .traffic .t-mese td { padding: 8px 8px; text-align: right; border: 0; border-bottom: 1px solid #F0ECE3; vertical-align: top; background: none; text-transform: none; letter-spacing: 0; white-space: nowrap; }
+  .traffic .t-mese th { font-size: 0.68rem; font-weight: 600; color: var(--gray-500); }
+  .traffic .t-mese th:first-child, .traffic .t-mese td:first-child { text-align: left; color: var(--gray-500); }
+  .traffic .t-mese tr:last-child td { border-bottom: 0; font-weight: 700; }
+  .traffic .t-mese .su, .traffic .t-mese .giu { display: block; font-size: 0.7rem; font-weight: 600; } .traffic .t-mese .su { color: #0F5A4A; } .traffic .t-mese .giu { color: #B3261E; }
   .traffic .t-bars { cursor: pointer; }
-  .traffic .t-bar.sel { background: #0F5A4A; }
+  .traffic .t-col.sel .t-bar { background: #0F5A4A; } .traffic .t-col.fut.sel .t-bar { background: #CFE3DC; border-color: #0F5A4A; }
   .traffic .t-yoy { color: var(--gray-500); }
   .traffic .t-yoy .su { color: #0F5A4A; }
   .traffic .t-yoy .giu { color: #B3261E; }
@@ -4712,7 +4750,7 @@ async function fetchAnalytics(url) {
 }
 
 // v6.07: toccando una barra del grafico si vede il giorno: incassato, ordini, margine, visite e conversione
-var INC_GIORNI = {}, TRAFFICO_GG = [], INC_PRIMA = null;
+var INC_GIORNI = {}, TRAFFICO_GG = [];
 function incassoPerGiorno(breakdown) {
   var out = {}, f = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit' });
   Object.keys(breakdown || {}).forEach(function (k) {
@@ -4725,25 +4763,119 @@ function incassoPerGiorno(breakdown) {
   });
   return out;
 }
+// v6.15: confronto con anno e mese precedenti, compresi i giorni che mancano a fine mese
+var CONF_GG = {}, CONF_MESI = {}, CONF_MODO = 'anno', CONF_GIRO = 0, CONF_STATO = '';
+var MESI_IT = ['gen', 'feb', 'mar', 'apr', 'mag', 'giu', 'lug', 'ago', 'set', 'ott', 'nov', 'dic'];
+function due(n) { return (n < 10 ? '0' : '') + n; }
+function giorniMese(y, m) { return new Date(Date.UTC(y, m, 0)).getUTCDate(); }
+function giornoPrima(d, modo) {
+  var y = parseInt(d.slice(0, 4), 10), m = parseInt(d.slice(5, 7), 10), g = parseInt(d.slice(8, 10), 10);
+  if (modo === 'anno') y--; else { m--; if (!m) { m = 12; y--; } }
+  return g > giorniMese(y, m) ? null : y + '-' + due(m) + '-' + due(g);
+}
+function eurT(n) { return '€' + Math.round(n).toLocaleString('it-IT'); }
+function varT(ora, prima) {
+  if (!(prima > 0)) return '';
+  var x = Math.round((ora - prima) / prima * 100);
+  return '<b class="' + (x >= 0 ? 'su' : 'giu') + '">' + (x >= 0 ? '▲ +' : '▼ ') + x + '%</b>';
+}
+function confDi(d, modo) {
+  var p = giornoPrima(d, modo); if (!p) return { d: null };
+  return { d: p, v: CONF_MESI[p.slice(0, 7)] === 'ok' ? (CONF_GG[p] || { inc: 0, n: 0 }) : null };
+}
+function sommaMese(mese, fino) {
+  if (CONF_MESI[mese] !== 'ok') return null;
+  var t = 0; for (var g = 1; g <= 31 && g <= fino; g++) { var v = CONF_GG[mese + '-' + due(g)]; if (v) t += v.inc; }
+  return t;
+}
 function toccaBarra(ev) {
-  var box = document.getElementById('t-bars'), det = document.getElementById('t-day'); if (!box || !det || !TRAFFICO_GG.length) return;
+  var box = document.getElementById('t-bars'); if (!box || !TRAFFICO_GG.length) return;
   var r = box.getBoundingClientRect(), i = Math.floor((ev.clientX - r.left) / r.width * TRAFFICO_GG.length);
-  i = Math.max(0, Math.min(TRAFFICO_GG.length - 1, i));
-  var x = TRAFFICO_GG[i], v = INC_GIORNI[x.d] || { inc: 0, mar: 0, n: 0 };
+  mostraGiorno(TRAFFICO_GG[Math.max(0, Math.min(TRAFFICO_GG.length - 1, i))].d);
+}
+var GIORNO_SEL = '';
+function mostraGiorno(d) {
+  var box = document.getElementById('t-bars'), det = document.getElementById('t-day'); if (!box || !det) return;
+  var i = -1; TRAFFICO_GG.forEach(function (x, k) { if (x.d === d) i = k; }); if (i < 0) return;
+  GIORNO_SEL = d;
+  var x = TRAFFICO_GG[i], v = INC_GIORNI[d] || { inc: 0, mar: 0, n: 0 };
   var it = function (n) { return Math.round(n).toLocaleString('it-IT'); };
   Array.prototype.forEach.call(box.children, function (b, k) { b.classList.toggle('sel', k === i); });
-  det.hidden = false;
-  det.innerHTML = '<b>' + x.d.slice(8, 10) + '/' + x.d.slice(5, 7) + '</b> · incassato <b>€' + it(v.inc) + '</b> · ' + v.n + ' ordini · margine €' + it(v.mar)
+  var h = '<b>' + d.slice(8, 10) + '/' + d.slice(5, 7) + '</b>';
+  if (x.fut) h += ' · deve ancora arrivare';
+  else h += ' · incassato <b>' + eurT(v.inc) + '</b> · ' + v.n + ' ordini · margine ' + eurT(v.mar)
     + '<br>' + it(x.s) + ' visite · conversione ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%';
-  // v6.09: confronto con lo stesso giorno dell'anno precedente
-  var p = INC_PRIMA && INC_PRIMA[x.d];
-  if (p) {
-    var anno = parseInt(x.d.slice(0, 4)) - 1, diff = p.inc > 0 ? Math.round((v.inc - p.inc) / p.inc * 100) : null;
-    det.innerHTML += '<br><span class="t-yoy">' + x.d.slice(8, 10) + '/' + x.d.slice(5, 7) + '/' + anno + ': €' + it(p.inc) + ' · ' + p.n + ' ordini'
-      + (diff === null ? '' : ' · <b class="' + (diff >= 0 ? 'su' : 'giu') + '">' + (diff >= 0 ? '▲ +' : '▼ ') + diff + '%</b>') + '</span>';
-  } else if (INC_PRIMA) {
-    det.innerHTML += '<br><span class="t-yoy">anno precedente: nessuna vendita quel giorno</span>';
-  }
+  (CONF_SOLO_ANNO ? ['anno'] : ['anno', 'mese']).forEach(function (modo) {
+    var c = confDi(d, modo), nome = modo === 'anno' ? 'Anno scorso' : 'Mese scorso';
+    h += '<br><span class="t-yoy">';
+    if (!c.d) h += nome + ': giorno non presente';
+    else {
+      h += nome + ' ' + c.d.slice(8, 10) + '/' + c.d.slice(5, 7) + '/' + c.d.slice(2, 4) + ': ';
+      if (!c.v) h += CONF_MESI[c.d.slice(0, 7)] === 'errore' ? 'non disponibile' : 'carico…';
+      else { var dif = x.fut ? '' : varT(v.inc, c.v.inc); h += eurT(c.v.inc) + ' · ' + c.v.n + ' ordini' + (dif ? ' · ' + dif : ''); }
+    }
+    h += '</span>';
+  });
+  det.hidden = false; det.innerHTML = h;
+}
+function modoConfronto(m) { CONF_MODO = m; disegnaBarre(); }
+function disegnaBarre() {
+  var el = document.getElementById('t-chart'), gg = TRAFFICO_GG; if (!el || gg.length < 2) return;
+  var fmt = function (d) { return d.slice(8, 10) + '/' + d.slice(5, 7); };
+  var inc = function (d) { return INC_GIORNI[d] ? INC_GIORNI[d].inc : 0; };
+  var cmp = gg.map(function (x) { var c = confDi(x.d, CONF_MODO); return c.v ? c.v.inc : null; });
+  var max = Math.max.apply(null, gg.map(function (x, i) { return Math.max(inc(x.d), cmp[i] || 0); }).concat([1]));
+  var ultimo = -1; gg.forEach(function (x, i) { if (!x.fut) ultimo = i; });
+  var pc = function (v) { return Math.round(v / max * 100); };
+  var h = '<div class="t-tog"><span><i class="t-leg"></i>Confronta con</span>'
+    + '<button type="button" class="' + (CONF_MODO === 'anno' ? 'on' : '') + '" onclick="modoConfronto(&quot;anno&quot;)">Anno scorso</button>'
+    + (CONF_SOLO_ANNO ? '' : '<button type="button" class="' + (CONF_MODO === 'mese' ? 'on' : '') + '" onclick="modoConfronto(&quot;mese&quot;)">Mese scorso</button>')
+    + '<span>' + CONF_STATO + '</span></div>';
+  h += '<div class="t-bars" id="t-bars" onclick="toccaBarra(event)" aria-label="Incassato per giorno: tocca una barra per vedere il giorno">' + gg.map(function (x, i) {
+    if (x.fut) return '<span class="t-col fut"><i class="t-bar" style="height:' + Math.max(4, pc(cmp[i] || 0)) + '%"></i></span>';
+    return '<span class="t-col' + (i === ultimo ? ' last' : '') + '"><i class="t-bar" style="height:' + Math.max(3, pc(inc(x.d))) + '%"></i>' + (cmp[i] === null ? '' : '<i class="t-cmp" style="bottom:' + Math.min(98, pc(cmp[i])) + '%"></i>') + '</span>';
+  }).join('') + '</div>'
+    + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>incassato per giorno · tocca una barra</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div>'
+    + '<div class="t-day" id="t-day" hidden></div>' + tabellaMese();
+  el.innerHTML = h;
+  if (GIORNO_SEL) mostraGiorno(GIORNO_SEL);
+}
+// Mese in corso: finora, giorni che restano e totale, accanto allo stesso mese dell'anno scorso e al mese scorso
+function tabellaMese() {
+  if (!OGGI_ROMA || CONF_SOLO_ANNO) return '';
+  var mese = OGGI_ROMA.slice(0, 7), g = parseInt(OGGI_ROMA.slice(8, 10), 10), y = parseInt(mese.slice(0, 4), 10), m = parseInt(mese.slice(5, 7), 10), fine = giorniMese(y, m);
+  if (!TRAFFICO_GG.some(function (x) { return x.d === mese + '-01'; }) || !TRAFFICO_GG.some(function (x) { return x.d === OGGI_ROMA; })) return '';
+  var ora = 0; for (var k = 1; k <= g; k++) { var v = INC_GIORNI[mese + '-' + due(k)]; if (v) ora += v.inc; }
+  var ma = giornoPrima(mese + '-01', 'anno').slice(0, 7), mm = giornoPrima(mese + '-01', 'mese').slice(0, 7);
+  var nome = function (q) { return MESI_IT[parseInt(q.slice(5, 7), 10) - 1] + ' ' + q.slice(0, 4); };
+  var cella = function (n, extra) { return '<td>' + (n === null ? '…' : eurT(n)) + (extra || '') + '</td>'; };
+  var a1 = sommaMese(ma, g), a2 = sommaMese(ma, 31), b1 = sommaMese(mm, g), b2 = sommaMese(mm, 31);
+  var h = '<table class="t-mese"><thead><tr><th></th><th>' + nome(mese) + '</th><th>' + nome(ma) + '</th><th>' + nome(mm) + '</th></tr></thead><tbody>'
+    + '<tr><td>1–' + g + '</td><td><b>' + eurT(ora) + '</b></td>' + cella(a1, a1 === null ? '' : varT(ora, a1)) + cella(b1, b1 === null ? '' : varT(ora, b1)) + '</tr>';
+  var fm = giorniMese(parseInt(mm.slice(0, 4), 10), parseInt(mm.slice(5, 7), 10));
+  if (g < Math.max(fine, fm)) h += '<tr><td>' + (g < fine ? 'Restano ' + (g + 1 < fine ? (g + 1) + '–' + fine : fine) : 'Dal ' + (g + 1)) + '</td><td>—</td>' + cella(a1 === null ? null : a2 - a1) + cella(b1 === null ? null : b2 - b1) + '</tr>';
+  return h + '<tr><td>Mese intero</td><td>—</td>' + cella(a2) + cella(b2) + '</tr></tbody></table>';
+}
+var OGGI_ROMA = '', CONF_SOLO_ANNO = false;
+function caricaConfronti() {
+  var giro = ++CONF_GIRO, mesi = {};
+  TRAFFICO_GG.forEach(function (x) { (CONF_SOLO_ANNO ? ['anno'] : ['anno', 'mese']).forEach(function (modo) { var p = giornoPrima(x.d, modo); if (p) mesi[p.slice(0, 7)] = 1; }); });
+  var coda = Object.keys(mesi).filter(function (q) { return CONF_MESI[q] !== 'ok'; }).sort().reverse(), tot = coda.length, fatti = 0;
+  CONF_STATO = tot ? 'carico…' : '';
+  var uno = function () {
+    if (giro !== CONF_GIRO) return;
+    var q = coda.shift(); if (!q) return;
+    CONF_MESI[q] = 'carico';
+    fetch('/api/incasso-mese?m=' + q).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.success) throw new Error('no');
+      Object.keys(j.giorni).forEach(function (g) { CONF_GG[g] = j.giorni[g]; }); CONF_MESI[q] = 'ok';
+    }).catch(function () { CONF_MESI[q] = 'errore'; }).then(function () {
+      fatti++; if (giro !== CONF_GIRO) return;
+      CONF_STATO = fatti < tot ? 'carico…' : (Object.keys(mesi).some(function (z) { return CONF_MESI[z] === 'errore'; }) ? 'alcuni mesi non disponibili' : '');
+      disegnaBarre(); uno();
+    });
+  };
+  uno(); uno();
 }
 
 // v5.59: visite giornaliere e tasso di conversione del sito per il periodo scelto
@@ -4756,20 +4888,19 @@ function caricaTraffico(qs) {
       return;
     }
     var gg = t.giorni || [], n = gg.length || 1, media = Math.round(t.sessioni / n);
-    TRAFFICO_GG = gg; INC_PRIMA = t.anno_prima || null;
+    OGGI_ROMA = t.oggi || ''; CONF_SOLO_ANNO = gg.length > 100; GIORNO_SEL = ''; if (CONF_SOLO_ANNO) CONF_MODO = 'anno';
+    TRAFFICO_GG = gg.slice();
+    if (gg.length > 1 && gg[gg.length - 1].d === OGGI_ROMA) {
+      var ym = OGGI_ROMA.slice(0, 7), fineM = giorniMese(parseInt(ym.slice(0, 4), 10), parseInt(ym.slice(5, 7), 10));
+      for (var gf = parseInt(OGGI_ROMA.slice(8, 10), 10) + 1; gf <= fineM; gf++) TRAFFICO_GG.push({ d: ym + '-' + due(gf), s: 0, o: 0, fut: true });
+    }
     var it = function (v) { return Math.round(v).toLocaleString('it-IT'); };
     var html = '<div class="t-kpi t-click" role="button" tabindex="0" onclick="toggleFonti()" onkeydown="if(event.key===&quot;Enter&quot;)toggleFonti()"><div class="ch-lab">Visite sito <span class="t-more">· da dove ›</span></div><div class="t-val">' + it(t.sessioni) + '</div><div class="t-sub">' + (n > 1 ? 'media ' + it(media) + ' al giorno' : 'sessioni tluxy.com') + '</div></div>'
       + '<div class="t-kpi"><div class="ch-lab">Conversione</div><div class="t-val">' + t.conversione.toFixed(2).replace('.', ',') + '%</div><div class="t-sub">' + it(t.checkout) + ' acquisti sul sito</div></div>';
-    if (gg.length > 1) {
-      // v6.08: l'altezza delle barre segue l'incassato del giorno (prima seguiva le visite)
-      var incG = function (x) { var v = INC_GIORNI[x.d]; return v ? v.inc : 0; };
-      var max = Math.max.apply(null, gg.map(incG).concat([1]));
-      var fmt = function (d) { return d.slice(8, 10) + '/' + d.slice(5, 7); };
-      html += '<div class="t-bars" id="t-bars" onclick="toccaBarra(event)" aria-label="Incassato per giorno: tocca una barra per vedere il giorno">' + gg.map(function (x, i) { return '<span class="t-bar' + (i === gg.length - 1 ? ' last' : '') + '" style="height:' + Math.max(4, Math.round(incG(x) / max * 100)) + '%" title="' + fmt(x.d) + ': incassato €' + it(incG(x)) + ' · ' + it(x.s) + ' visite · conv. ' + (x.s ? (x.o / x.s * 100).toFixed(2).replace('.', ',') : '0') + '%"></span>'; }).join('') + '</div>'
-        + '<div class="t-axis"><span>' + fmt(gg[0].d) + '</span><span>incassato per giorno · tocca una barra</span><span>' + fmt(gg[gg.length - 1].d) + '</span></div><div class="t-day" id="t-day" hidden></div>';
-    }
+    if (gg.length > 1) html += '<div class="t-chart" id="t-chart"></div>';
     box.innerHTML = html + '<div class="t-src" id="t-src" hidden></div><div class="t-kpi t-nl" id="t-nl"><span class="ch-lab">Iscritti newsletter</span><span class="t-sub">carico…</span></div><div class="t-kpi t-nl" id="t-ads"><span class="ch-lab">Pubblicità</span><span class="t-sub">carico…</span></div>';
     TRAFFICO_QS = qs;
+    if (gg.length > 1) { disegnaBarre(); caricaConfronti(); }
     caricaIscritti(qs);
     caricaAds(qs);
   }).catch(function () { box.innerHTML = '<div class="t-err">Visite non disponibili.</div>'; });
@@ -6874,6 +7005,7 @@ export default async function handler(req, res) {
       if (query.get('dhlcombo')) { const E = process.env; const T = String(E.DHL_XML_SITEID_TEST || '').trim(), TP = String(E.DHL_XML_PASSWORD_TEST || '').trim(), P = String(E.DHL_XML_SITEID || '').trim(), PP = String(E.DHL_XML_PASSWORD || '').trim(); const urls = { test: 'https://xmlpitest-ea.dhl.com/XMLShippingServlet', prod: 'https://xmlpi-ea.dhl.com/XMLShippingServlet' }; const combos = { 'siteTEST+passTEST': [T, TP], 'siteTEST+passPROD': [T, PP], 'sitePROD+passTEST': [P, TP], 'sitePROD+passPROD': [P, PP] }; const out = {}; for (const [n, [si, pw]] of Object.entries(combos)) for (const [u, url] of Object.entries(urls)) { const e = { url, site: si, pass: pw, account: String(E.DHL_ACCOUNT || '').trim() }; const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0"><Request><ServiceHeader><MessageTime>' + new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00') + '</MessageTime><MessageReference>TLUXYCOMBO000000000000000000000</MessageReference><SiteID>' + dhlEsc(si) + '</SiteID><Password>' + dhlEsc(pw) + '</Password></ServiceHeader></Request><LanguageCode>it</LanguageCode><AWBNumber>9013057502</AWBNumber><LevelOfDetails>LAST_CHECK_POINT_ONLY</LevelOfDetails></req:KnownTrackingRequest>'; try { const r = await dhlPost(e, xml); out[n + '@' + u] = r.errori.length ? r.errori.join('|').slice(0, 80) : 'OK'; } catch (x) { out[n + '@' + u] = 'err ' + x.message; } } return res.json({ prefissi: { siteTEST: T.slice(0, 4), sitePROD: P.slice(0, 4) }, uguali: { site: T === P, pass: TP === PP }, hash: { siteTEST: crypto.createHash('sha256').update(T).digest('hex').slice(0, 6), sitePROD: crypto.createHash('sha256').update(P).digest('hex').slice(0, 6), passTEST: crypto.createHash('sha256').update(TP).digest('hex').slice(0, 6), passPROD: crypto.createHash('sha256').update(PP).digest('hex').slice(0, 6) }, out }); }
       if (query.get('sql')) { const token = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q: query.get('sql') } }) }); return res.json(await r.json()); }
       if (query.get('listino')) { const pt = query.get('listino'); if (!LISTINO_PARTNER[pt]) return res.json({ error: 'partner sconosciuto' }); const base = 'https://erp-marginalita-last.vercel.app/listino/' + pt + '?k=' + listinoToken(pt, 'k'); return res.json({ partner: base, interno: base + '&a=' + listinoToken(pt, 'a'), passo: query.get('avanza') === '1' ? await listinoAggiorna() : null, meta: await kvGet('listino:b2b:meta'), cfg: await kvGet('listino:cfg:' + pt) }); }
+      if (query.get('incmese')) return res.json(await incassoMeseErp(query.get('incmese')));
       if (query.get('yoy')) { const p = query.get('yoy').split(','); return res.json(await incassoAnnoPrima(p[0], p[1])); }
       if (query.get('trk')) return res.json(await dhlTracking(query.get('trk'), query.get('live') === '1'));
       if (query.get('trkall')) return res.json(await controllaTrackingDuomo(true));
@@ -7248,13 +7380,17 @@ export default async function handler(req, res) {
         return res.json({ success: true, fonti: await trafficoFonti(da, a) });
       } catch (e) { return res.json({ success: false, error: e.message }); }
     }
+    if (req.method === 'GET' && path === '/api/incasso-mese') {
+      const mese = String(query.get('m') || '');
+      if (!/^20[0-9]{2}-(0[1-9]|1[0-2])$/.test(mese) || mese > getRomeDateString().slice(0, 7)) return res.json({ success: false, error: 'mese non valido' });
+      try { return res.json({ success: true, mese, giorni: await incassoMeseErp(mese) }); } catch (e) { console.error('incassoMeseErp', mese, e.message); return res.json({ success: false, error: e.message }); }
+    }
     if (req.method === 'GET' && path === '/api/traffico') {
       try {
         const rg = getDateRange(query.get('periodo') || 'today', query.get('from'), query.get('to'));
         const da = getRomeDateString(new Date(rg.dateFrom)), a = getRomeDateString(new Date(rg.dateTo));
         const base = await trafficoSito(da, a);
-        let anno_prima = null; try { anno_prima = await incassoAnnoPrima(da, a); } catch (e) { console.error('incassoAnnoPrima', e.message); }
-        return res.json({ success: true, da, a, ...base, anno_prima });
+        return res.json({ success: true, da, a, ...base, oggi: getRomeDateString() });
       } catch (e) {
         let scopes = null;
         try { const t = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/oauth/access_scopes.json`, { headers: { 'X-Shopify-Access-Token': t } }); scopes = (await r.json()).access_scopes?.map(x => x.handle); } catch (_) {}
