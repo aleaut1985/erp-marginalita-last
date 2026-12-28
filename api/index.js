@@ -1535,10 +1535,37 @@ async function incassoAnnoPrima(da, a) {
 }
 
 // v6.15: incassato per giorno di un mese intero, con lo stesso calcolo della dashboard (resi scalati, prezzi B2B). Serve ai confronti con mese e anno precedenti.
+// Gli ordini completi sono leggibili solo per gli ultimi 60 giorni: per i mesi più vecchi si usa il report vendite Shopify, ordine per ordine, scalando i resi dal giorno della vendita.
+async function incassoMeseReport(mese, ultimo) {
+  const token = await getShopifyAccessToken();
+  const ql = async (q) => {
+    const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q } }) });
+    const j = await r.json(); const x = j.data && j.data.shopifyqlQuery;
+    if (j.errors || !x || !x.tableData) throw new Error('report Shopify: ' + JSON.stringify(j.errors || (x && x.parseErrors) || 'nessun dato').slice(0, 200));
+    return x.tableData.rows || [];
+  };
+  const da = mese + '-01', a = mese + '-' + String(ultimo).padStart(2, '0');
+  const [vend, resi] = await Promise.all([
+    ql(`FROM sales SHOW total_sales WHERE order_or_return = 'order' GROUP BY order_name, day SINCE ${da} UNTIL ${a} LIMIT 10000`),
+    ql(`FROM sales SHOW total_sales WHERE order_or_return = 'return' GROUP BY order_name SINCE ${da} UNTIL ${getRomeDateString()} LIMIT 10000`)
+  ]);
+  const ord = {};
+  vend.forEach(x => { const o = ord[x.order_name] || (ord[x.order_name] = { g: String(x.day).slice(0, 10), v: 0 }); const g = String(x.day).slice(0, 10); if (g < o.g) o.g = g; o.v += parseFloat(x.total_sales) || 0; });
+  resi.forEach(x => { if (ord[x.order_name]) ord[x.order_name].v += parseFloat(x.total_sales) || 0; });
+  const giorni = {};
+  Object.values(ord).forEach(o => { if (o.v < 0.5) return; if (!giorni[o.g]) giorni[o.g] = { inc: 0, n: 0 }; giorni[o.g].inc += o.v; giorni[o.g].n++; });
+  Object.values(giorni).forEach(x => { x.inc = Math.round(x.inc); });
+  return giorni;
+}
 async function incassoMeseErp(mese) {
-  const KEY = 'incmese:v1:' + mese;
+  const KEY = 'incmese:v2:' + mese;
   try { const c = await kvGet(KEY); if (c) return JSON.parse(c); } catch (e) {}
   const [y, m] = mese.split('-').map(Number), ultimo = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  if (Date.now() - Date.parse(mese + '-01T00:00:00Z') > 58 * 86400000) {
+    const g = await incassoMeseReport(mese, ultimo);
+    await kvSetEx(KEY, 86400, JSON.stringify(g));
+    return g;
+  }
   const ordini = await processOrders(await getShopifyOrders('custom', mese + '-01', mese + '-' + String(ultimo).padStart(2, '0')));
   await caricaPrezziMarkFoy(ordini);
   const fissi = ordini.filter(o => ['MARK_FOYS', 'THE_BRADERY'].includes(riconosciMarketplace(o).key));
@@ -7005,7 +7032,7 @@ export default async function handler(req, res) {
       if (query.get('dhlcombo')) { const E = process.env; const T = String(E.DHL_XML_SITEID_TEST || '').trim(), TP = String(E.DHL_XML_PASSWORD_TEST || '').trim(), P = String(E.DHL_XML_SITEID || '').trim(), PP = String(E.DHL_XML_PASSWORD || '').trim(); const urls = { test: 'https://xmlpitest-ea.dhl.com/XMLShippingServlet', prod: 'https://xmlpi-ea.dhl.com/XMLShippingServlet' }; const combos = { 'siteTEST+passTEST': [T, TP], 'siteTEST+passPROD': [T, PP], 'sitePROD+passTEST': [P, TP], 'sitePROD+passPROD': [P, PP] }; const out = {}; for (const [n, [si, pw]] of Object.entries(combos)) for (const [u, url] of Object.entries(urls)) { const e = { url, site: si, pass: pw, account: String(E.DHL_ACCOUNT || '').trim() }; const xml = '<?xml version="1.0" encoding="UTF-8"?><req:KnownTrackingRequest xmlns:req="http://www.dhl.com" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.dhl.com TrackingRequestKnown.xsd" schemaVersion="1.0"><Request><ServiceHeader><MessageTime>' + new Date().toISOString().replace(/\.\d+Z$/, '.000+00:00') + '</MessageTime><MessageReference>TLUXYCOMBO000000000000000000000</MessageReference><SiteID>' + dhlEsc(si) + '</SiteID><Password>' + dhlEsc(pw) + '</Password></ServiceHeader></Request><LanguageCode>it</LanguageCode><AWBNumber>9013057502</AWBNumber><LevelOfDetails>LAST_CHECK_POINT_ONLY</LevelOfDetails></req:KnownTrackingRequest>'; try { const r = await dhlPost(e, xml); out[n + '@' + u] = r.errori.length ? r.errori.join('|').slice(0, 80) : 'OK'; } catch (x) { out[n + '@' + u] = 'err ' + x.message; } } return res.json({ prefissi: { siteTEST: T.slice(0, 4), sitePROD: P.slice(0, 4) }, uguali: { site: T === P, pass: TP === PP }, hash: { siteTEST: crypto.createHash('sha256').update(T).digest('hex').slice(0, 6), sitePROD: crypto.createHash('sha256').update(P).digest('hex').slice(0, 6), passTEST: crypto.createHash('sha256').update(TP).digest('hex').slice(0, 6), passPROD: crypto.createHash('sha256').update(PP).digest('hex').slice(0, 6) }, out }); }
       if (query.get('sql')) { const token = await getShopifyAccessToken(); const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2025-10/graphql.json`, { method: 'POST', headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ query: 'query($q:String!){ shopifyqlQuery(query:$q){ tableData { columns { name } rows } parseErrors } }', variables: { q: query.get('sql') } }) }); return res.json(await r.json()); }
       if (query.get('listino')) { const pt = query.get('listino'); if (!LISTINO_PARTNER[pt]) return res.json({ error: 'partner sconosciuto' }); const base = 'https://erp-marginalita-last.vercel.app/listino/' + pt + '?k=' + listinoToken(pt, 'k'); return res.json({ partner: base, interno: base + '&a=' + listinoToken(pt, 'a'), passo: query.get('avanza') === '1' ? await listinoAggiorna() : null, meta: await kvGet('listino:b2b:meta'), cfg: await kvGet('listino:cfg:' + pt) }); }
-      if (query.get('incmese')) return res.json(await incassoMeseErp(query.get('incmese')));
+      if (query.get('incmese')) return res.json(query.get('report') ? await incassoMeseReport(query.get('incmese'), parseInt(query.get('report'))) : await incassoMeseErp(query.get('incmese')));
       if (query.get('yoy')) { const p = query.get('yoy').split(','); return res.json(await incassoAnnoPrima(p[0], p[1])); }
       if (query.get('trk')) return res.json(await dhlTracking(query.get('trk'), query.get('live') === '1'));
       if (query.get('trkall')) return res.json(await controllaTrackingDuomo(true));
